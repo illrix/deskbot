@@ -1,0 +1,1444 @@
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <time.h>
+#include <vector>
+#include <FS.h>
+#include <LittleFS.h>
+
+// Wi-Fi Credentials
+const char* ssid     = "ssid";
+const char* password = "password";
+
+// Time Zone Offset for IST (UTC +5:30 -> 19800 seconds)
+const long gmtOffset_sec = 19800;
+const int daylightOffset_sec = 0;
+
+// OLED Setup (128x64)
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+
+ESP8266WebServer server(80);
+
+// App States (0: Clock, 1: Stopwatch, 2: Pomodoro, 3: Marquee, 4: Image/GIF, 5: Todo, 6: Animation)
+int activeMode = 0; 
+
+// Stopwatch Variables
+bool swRunning = false;
+unsigned long swStartMillis = 0;
+unsigned long swElapsedSeconds = 0;
+
+// Pomodoro Variables (in seconds)
+bool pomoRunning = false;
+bool isWorkPhase = true;
+unsigned long pomoTotalSecs = 25 * 60; 
+unsigned long pomoBreakSecs = 5 * 60;  
+unsigned long pomoEndMillis = 0;
+
+// Marquee Text
+String marqueeText = "Welcome to ESP8266 IoT Hub! --- ";
+int marqueeX = 128;
+
+// Multi-Task To-Do List & Animation Selection
+std::vector<String> todoList = {"Check build", "Fix wiring"};
+String currentAnimation = "Stars";
+
+// Function Prototypes
+void handleRoot();
+void handleStatusJSON();
+void handleSetMode();
+void handlePomodoroConfig();
+void handleSetMarquee();
+void handleHexUpload();
+void handleAnimUpload();
+void handleAddTodo();
+void handleDeleteTodo();
+void handleClearTodo();
+void handleAnim();
+
+void setup() {
+  Serial.begin(115200);
+
+  if (!LittleFS.begin()) {
+    Serial.println("LittleFS Mount Failed!");
+  }
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println(F("OLED init failed"));
+    for (;;);
+  }
+
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 20);
+  display.println("Connecting WiFi...");
+  display.display();
+
+  WiFi.begin(ssid, password);
+  int attempts = 0;
+  while (WiFi.status() != WL_CONNECTED && attempts < 25) {
+    delay(500);
+    display.print(".");
+    display.display();
+    attempts++;
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("\nConnected! IP Address: ");
+    Serial.println(WiFi.localIP());
+  }
+
+  configTime(gmtOffset_sec, daylightOffset_sec, "pool.ntp.org", "time.nist.gov");
+
+  // Web Server Routes
+  server.on("/", handleRoot);
+  server.on("/status", handleStatusJSON); 
+  server.on("/set_mode", handleSetMode);
+
+  server.on("/sw_start", []() { swRunning = true; swStartMillis = millis() - (swElapsedSeconds * 1000); server.send(204); });
+  server.on("/sw_stop", []() { swRunning = false; server.send(204); });
+  server.on("/sw_reset", []() { swRunning = false; swElapsedSeconds = 0; server.send(204); });
+
+  server.on("/pomo_config", handlePomodoroConfig);
+  server.on("/pomo_start", []() { 
+    pomoRunning = true; 
+    isWorkPhase = true; 
+    pomoEndMillis = millis() + (pomoTotalSecs * 1000); 
+    server.send(204); 
+  });
+  server.on("/pomo_stop", []() { pomoRunning = false; server.send(204); });
+
+  server.on("/set_marquee", handleSetMarquee);
+
+  // Static image uploader (1024-byte hex bitmap)
+  server.on("/upload_hex", HTTP_POST, handleHexUpload);
+
+  // Animated GIF frame uploader (chunked append)
+  server.on("/upload_anim", HTTP_POST, handleAnimUpload);
+  server.on("/del_anim", []() { LittleFS.remove("/logo.anim"); server.send(204); });
+
+  server.on("/add_todo", handleAddTodo);
+  server.on("/del_todo", handleDeleteTodo);
+  server.on("/clear_todo", handleClearTodo);
+  server.on("/anim", handleAnim);
+
+  server.begin();
+}
+
+void loop() {
+  server.handleClient();
+
+  display.clearDisplay();
+
+  if (activeMode == 0) {
+    time_t now = time(nullptr);
+    struct tm* timeinfo = localtime(&now);
+
+    char timeStr[9];
+    sprintf(timeStr, "%02d:%02d:%02d", timeinfo->tm_hour, timeinfo->tm_min, timeinfo->tm_sec);
+    display.setTextSize(2);
+    display.setCursor(12, 16);
+    display.print(timeStr);
+
+    char dateStr[12];
+    sprintf(dateStr, "%02d/%02d/%04d", timeinfo->tm_mday, timeinfo->tm_mon + 1, timeinfo->tm_year + 1900);
+    display.setTextSize(1);
+    display.setCursor(28, 42);
+    display.print(dateStr);
+
+  } else if (activeMode == 1) {
+    if (swRunning) {
+      swElapsedSeconds = (millis() - swStartMillis) / 1000;
+    }
+    display.setTextSize(1);
+    display.setCursor(26, 6);
+    display.print("- STOPWATCH -");
+
+    int mins = swElapsedSeconds / 60;
+    int secs = swElapsedSeconds % 60;
+    char swStr[6];
+    sprintf(swStr, "%02d:%02d", mins, secs);
+
+    display.setTextSize(3);
+    display.setCursor(24, 26);
+    display.print(swStr);
+
+  } else if (activeMode == 2) {
+    unsigned long remainingSecs = 0;
+    if (pomoRunning && millis() < pomoEndMillis) {
+      remainingSecs = (pomoEndMillis - millis()) / 1000;
+    } else if (pomoRunning && millis() >= pomoEndMillis) {
+      isWorkPhase = !isWorkPhase;
+      unsigned long nextDuration = isWorkPhase ? pomoTotalSecs : pomoBreakSecs;
+      pomoEndMillis = millis() + (nextDuration * 1000);
+    }
+
+    display.setTextSize(1);
+    display.setCursor(16, 6);
+    display.print(isWorkPhase ? "- POMODORO WORK -" : "- BREAK TIME! -");
+
+    int pMins = remainingSecs / 60;
+    int pSecs = remainingSecs % 60;
+    char pomoStr[6];
+    sprintf(pomoStr, "%02d:%02d", pMins, pSecs);
+
+    display.setTextSize(3);
+    display.setCursor(24, 26);
+    display.print(pomoStr);
+
+  } else if (activeMode == 3) {
+    // Mode 3: Single-Line Scrolling Marquee Ticker
+    display.setTextSize(1);
+    display.setCursor(marqueeX, 28);
+    display.print(marqueeText);
+
+    marqueeX -= 2;
+    if (marqueeX < -(int)(marqueeText.length() * 6)) {
+      marqueeX = 128; 
+    }
+    delay(35); 
+
+  } else if (activeMode == 4) {
+    // Mode 4: GIF animation (if /logo.anim exists) else static /logo.raw
+    bool playedAnim = false;
+
+    File animFile = LittleFS.open("/logo.anim", "r");
+    if (animFile && animFile.size() >= 4) {
+      uint8_t hdr[4];
+      animFile.read(hdr, 4);
+      unsigned int delayMs   = hdr[0] | (hdr[1] << 8);
+      unsigned int frameCnt  = hdr[2] | (hdr[3] << 8);
+      if (frameCnt > 0 && animFile.size() >= (long)(4 + (unsigned long)frameCnt * 1024)) {
+        unsigned int frameIdx = (millis() / (delayMs ? delayMs : 100)) % frameCnt;
+        animFile.seek(4 + (unsigned long)frameIdx * 1024, SeekSet);
+        uint8_t buf[1024];  // only ONE frame in RAM at a time
+        if (animFile.read(buf, 1024) == 1024) {
+          display.drawBitmap(0, 0, buf, 128, 64, SSD1306_WHITE);
+          playedAnim = true;
+        }
+      }
+    }
+    if (animFile) animFile.close();
+
+    if (!playedAnim) {
+      File imgFile = LittleFS.open("/logo.raw", "r");
+      if (imgFile) {
+        uint8_t bitmapBuf[1024];
+        imgFile.read(bitmapBuf, 1024);
+        imgFile.close();
+        display.drawBitmap(0, 0, bitmapBuf, 128, 64, SSD1306_WHITE);
+      } else {
+        display.setTextSize(1);
+        display.setCursor(15, 25);
+        display.print("No Image Found!");
+      }
+    }
+
+  } else if (activeMode == 5) {
+    display.setTextSize(1);
+    display.setCursor(30, 2);
+    display.print("- TO-DO LIST -");
+
+    int yPos = 16;
+    int startIndex = 0;
+    if (todoList.size() > 4) {
+      startIndex = (millis() / 2000) % (todoList.size() - 3); 
+    }
+
+    for (size_t i = startIndex; i < todoList.size() && i < startIndex + 4; i++) {
+      display.setCursor(2, yPos);
+      String item = todoList[i];
+      if (item.length() > 18) item = item.substring(0, 15) + "...";
+      display.print(i + 1); display.print(". "); display.print(item);
+      yPos += 12;
+    }
+    if (todoList.empty()) {
+      display.setCursor(15, 30);
+      display.print("No tasks pending!");
+    }
+
+  } else if (activeMode == 6) {
+    // Mode 6: Clean Full-Screen Animations (No text header)
+
+    if (currentAnimation == "Stars") {
+      unsigned long t = millis() / 800;
+
+      auto draw5PointStar = [&](int ox, int oy, int phase) {
+        bool bright = ((t + phase) % 2 == 0);
+        if (!bright) return;
+        display.drawPixel(ox+2, oy, SSD1306_WHITE);
+        display.drawPixel(ox+1, oy+1, SSD1306_WHITE); display.drawPixel(ox+2, oy+1, SSD1306_WHITE); display.drawPixel(ox+3, oy+1, SSD1306_WHITE);
+        display.drawPixel(ox, oy+2, SSD1306_WHITE); display.drawPixel(ox+4, oy+2, SSD1306_WHITE);
+        display.drawPixel(ox+1, oy+3, SSD1306_WHITE); display.drawPixel(ox+3, oy+3, SSD1306_WHITE);
+      };
+
+      draw5PointStar(15, 12, 0);
+      draw5PointStar(85, 10, 1);
+      draw5PointStar(105, 40, 2);
+      draw5PointStar(35, 45, 1);
+
+      if (t % 2 == 0) {
+        display.drawPixel(55, 20, SSD1306_WHITE);
+        display.drawPixel(20, 32, SSD1306_WHITE);
+        display.drawPixel(95, 52, SSD1306_WHITE);
+      }
+
+    } else if (currentAnimation == "Moon") {
+      display.fillCircle(88, 28, 16, SSD1306_WHITE);
+      display.fillCircle(96, 23, 14, SSD1306_BLACK); 
+      display.drawPixel(82, 22, SSD1306_BLACK);
+      display.drawPixel(85, 33, SSD1306_BLACK);
+
+      unsigned long mt = millis() / 900;
+      if (mt % 2 == 0) {
+        display.drawPixel(20, 15, SSD1306_WHITE);
+        display.drawPixel(45, 45, SSD1306_WHITE);
+      }
+      display.drawPixel(15, 50, SSD1306_WHITE);
+
+      int mcx = (millis() / 100) % 150 - 20;
+      display.fillCircle(mcx + 10, 48, 6, SSD1306_WHITE);
+      display.fillCircle(mcx + 17, 45, 8, SSD1306_WHITE);
+      display.fillRect(mcx + 10, 48, 14, 5, SSD1306_WHITE);
+
+    } else if (currentAnimation == "DaySky") {
+      int cx = 30, cy = 22;
+      display.fillCircle(cx, cy, 9, SSD1306_WHITE);
+      int pulse = (millis() / 400) % 2;
+      display.drawLine(cx, cy - 11 - pulse, cx, cy - 15 - pulse, SSD1306_WHITE);
+      display.drawLine(cx, cy + 11 + pulse, cx, cy + 14 + pulse, SSD1306_WHITE);
+      display.drawLine(cx - 11 - pulse, cy, cx - 15 - pulse, cy, SSD1306_WHITE);
+      display.drawLine(cx + 11 + pulse, cy, cx + 14 + pulse, cy, SSD1306_WHITE);
+
+      int dcx1 = (millis() / 50) % 160 - 30;
+      display.fillCircle(dcx1 + 70, 32, 8, SSD1306_WHITE);
+      display.fillCircle(dcx1 + 79, 28, 11, SSD1306_WHITE);
+      display.fillCircle(dcx1 + 90, 32, 8, SSD1306_WHITE);
+      display.fillRect(dcx1 + 70, 32, 20, 8, SSD1306_WHITE);
+
+      int dcx2 = (millis() / 80) % 180 - 40;
+      display.fillCircle(dcx2 + 25, 50, 6, SSD1306_WHITE);
+      display.fillCircle(dcx2 + 32, 46, 8, SSD1306_WHITE);
+      display.fillRect(dcx2 + 25, 50, 14, 6, SSD1306_WHITE);
+
+    } else if (currentAnimation == "LofiGarden") {
+      display.drawLine(0, 55, 128, 55, SSD1306_WHITE); 
+      display.fillCircle(30, 60, 16, SSD1306_BLACK);
+      display.drawCircle(30, 60, 16, SSD1306_WHITE);
+
+      display.fillRect(14, 42, 3, 13, SSD1306_WHITE); 
+      display.fillCircle(15, 37, 7, SSD1306_WHITE);  
+
+      display.fillRect(105, 45, 2, 10, SSD1306_WHITE);
+      display.fillCircle(106, 41, 5, SSD1306_WHITE);
+
+      display.drawPixel(48, 54, SSD1306_WHITE); display.drawPixel(48, 53, SSD1306_WHITE);
+      display.drawPixel(72, 54, SSD1306_WHITE); display.drawPixel(72, 53, SSD1306_WHITE);
+      display.drawPixel(90, 54, SSD1306_WHITE); display.drawPixel(90, 53, SSD1306_WHITE);
+
+      int fx = (millis() / 40) % 140 - 10;
+      int fy = 25 + (sin(millis() / 250.0) * 6);
+      display.fillCircle(fx, fy, 2, SSD1306_WHITE);
+    }
+  }
+
+  display.display();
+  delay(40);
+}
+
+void handleStatusJSON() {
+  String json = "{";
+  json += "\"mode\":" + String(activeMode) + ",";
+  json += "\"sw_sec\":" + String(swElapsedSeconds) + ",";
+  json += "\"sw_run\":" + String(swRunning ? 1 : 0) + ",";
+  json += "\"pomo_run\":" + String(pomoRunning ? 1 : 0);
+  json += "}";
+  server.send(200, "application/json", json);
+}
+
+
+const char INDEX_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<style>
+  :root { --bg: #f4f4f9; --card-bg: white; --text: #333; --btn-bg: #007BFF; }
+  body.dark { --bg: #121212; --card-bg: #1e1e1e; --text: #e0e0e0; --btn-bg: #0d6efd; }
+  body { font-family: sans-serif; text-align: center; padding: 15px; background: var(--bg); color: var(--text); transition: background 0.3s, color 0.3s; }
+  h2 { color: var(--text); }
+  .card { background: var(--card-bg); padding: 12px; margin: 10px auto; border-radius: 8px; max-width: 350px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+  button, input[type=submit] { padding: 8px 12px; margin: 4px; background: var(--btn-bg); color: white; border: none; border-radius: 4px; cursor: pointer; }
+  input[type=text], input[type=number] { padding: 6px; margin-right: 5px; border: 1px solid #ccc; border-radius: 4px; background: var(--card-bg); color: var(--text); }
+  canvas { border: 2px solid #333; background: black; margin: 10px auto; display: block; }
+  #cropper { touch-action: none; display: none; max-width: 100%; }
+  #preview { width: 256px; height: 128px; image-rendering: pixelated; }
+  .hint { font-size: 12px; opacity: 0.75; margin: 6px 0; }
+  .opt { display: inline-block; margin: 2px 6px; font-size: 14px; }
+  .theme-toggle { position: absolute; top: 10px; right: 15px; cursor: pointer; padding: 6px 10px; border-radius: 20px; background: var(--card-bg); border: 1px solid #ccc; }
+  .todo-row { display: flex; justify-content: space-between; align-items: center; margin: 6px 0; padding: 4px; border-bottom: 1px solid #ddd; }
+  .del-btn { background: #dc3545 !important; padding: 4px 8px !important; font-size: 12px; }
+  .row { display: flex; align-items: center; gap: 6px; font-size: 13px; margin: 4px 0; text-align: left; }
+  .row span { width: 78px; flex-shrink: 0; }
+  .row input[type=range] { flex: 1; }
+  .row output { width: 36px; text-align: right; }
+  .row select { flex: 1; padding: 5px; border-radius: 4px; background: var(--card-bg); color: var(--text); border: 1px solid #ccc; }
+  .num { width: 62px !important; flex-shrink: 0; }
+  .num2 { width: 52px !important; }
+  #upProg { display: none; margin-top: 8px; }
+  #upBar { width: 100%; height: 14px; }
+  #gifControls { display: none; margin: 6px 0; }
+</style>
+</head>
+<body>
+
+<div class="theme-toggle" onclick="toggleTheme()">🌓 Theme</div>
+<h2>ESP8266 IoT Hub</h2>
+
+<div class='card'><h3>Select Screen Mode</h3>
+  <button onclick="setMode(0)">Clock</button>
+  <button onclick="setMode(1)">Stopwatch</button>
+  <button onclick="setMode(2)">Pomodoro</button>
+  <button onclick="setMode(3)">Marquee</button>
+  <button onclick="setMode(4)">Image</button>
+  <button onclick="setMode(5)">To-Do</button>
+  <button onclick="setMode(6)">Anim</button>
+</div>
+
+<div class='card'><h3>Stopwatch Controls</h3>
+  <div id="sw-display" style="font-size:24px; font-weight:bold; margin-bottom:8px;">00:00</div>
+  <button onclick="fetch('/sw_start')" style='background:green;'>Start</button>
+  <button onclick="fetch('/sw_stop')" style='background:orange;'>Stop</button>
+  <button onclick="fetch('/sw_reset')" style='background:red;'>Reset</button>
+</div>
+
+<div class='card'><h3>Pomodoro Timer</h3>
+  <form action='/pomo_config' method='GET'>
+    Work Mins: <input type='number' name='work' value='25' min='1' max='99'><br><br>
+    Break Mins: <input type='number' name='break' value='5' min='1' max='99'><br>
+    <input type='submit' value='Configure'>
+  </form>
+  <button onclick="fetch('/pomo_start')" style='background:green;'>Start</button>
+  <button onclick="fetch('/pomo_stop')" style='background:orange;'>Stop</button>
+</div>
+
+<div class='card'><h3>Scrolling Marquee Text</h3>
+  <form action='/set_marquee' method='GET'>
+    <input type='text' name='text' placeholder='Marquee text...'>
+    <input type='submit' value='Update'>
+  </form>
+</div>
+
+<div class='card'><h3>OLED Image / GIF Uploader</h3>
+  <input type='file' id='upload' accept='image/*,.gif' onchange='loadImage(event)'>
+  <div class='hint'>Static images & animated GIFs. GIFs: decoded in-browser, converted to black/white, uploaded frame-by-frame (max 100 frames).</div>
+
+  <div id='gifControls'>
+    <button onclick='stepFrame(-1)'>&#8249; Prev</button>
+    <input type='number' id='fIdx' class='num2' value='1' min='1' oninput='jumpFrame(this.value)'>
+    / <span id='fTotal'>1</span>
+    <button onclick='stepFrame(1)'>Next &#8250;</button><br>
+    <label class='opt'><input type='checkbox' id='playPrev' onchange='updatePlay()'> Play preview</label>
+    <label class='opt'>Frame delay (ms) <input type='number' id='fDelay' class='num2' value='100' min='20' max='5000' style='width:64px'></label>
+    <div class='hint' id='gifNote'></div>
+  </div>
+
+  <div class='hint'>Drag inside the box to move it. Drag edges/corners to resize. Drag on the dark area to draw a new box.</div>
+  <canvas id='cropper' width='320' height='160'></canvas>
+  <div class='row' id='cropNums' style='display:none'>
+    <span>Crop</span>
+    X <input type='number' id='cx' class='num2' min='0'>
+    Y <input type='number' id='cy' class='num2' min='0'>
+    W <input type='number' id='cw' class='num2' min='16'>
+    H <input type='number' id='ch' class='num2' min='16'>
+  </div>
+  <label class='opt'><input type='checkbox' id='lockRatio' onchange='toggleLock()'> Lock 2:1 (no stretching)</label>
+  <button onclick='resetCrop()'>Reset Crop</button>
+
+  <div class='hint'>OLED preview (what you'll see on screen)</div>
+  <canvas id='preview' width='128' height='64'></canvas>
+
+  <label class='row'><span>Dither</span>
+    <select id='algo' onchange='scheduleRender()'>
+      <option value='fs'>Floyd-Steinberg (photos)</option>
+      <option value='atk'>Atkinson (crisp, small screens)</option>
+      <option value='stucki'>Stucki (smooth)</option>
+      <option value='jjn'>Jarvis-JJN (silky gradients)</option>
+      <option value='bayer'>Ordered Bayer 8x8 (retro)</option>
+      <option value='thr'>Threshold (logos / text)</option>
+    </select>
+  </label>
+  <label class='row'><span>Brightness</span><input type='range' id='bri' min='-100' max='100' value='0' oninput='rowInput(this)'><output>0</output></label>
+  <label class='row'><span>Contrast</span><input type='range' id='con' min='-100' max='100' value='0' oninput='rowInput(this)'><output>0</output></label>
+  <label class='row'><span>Gamma</span><input type='range' id='gam' min='0.5' max='2' step='0.05' value='1' oninput='rowInput(this)'><output>1</output></label>
+  <label class='row'><span>Saturation</span><input type='range' id='sat' min='0' max='200' step='5' value='0' oninput='rowInput(this)'><output>0</output></label>
+  <label class='row'><span>Sharpen</span><input type='range' id='shp' min='0' max='3' step='0.1' value='1.2' oninput='rowInput(this)'><output>1.2</output></label>
+  <label class='row'><span>Black point</span><input type='range' id='bp' min='0' max='254' value='0' oninput='rowInput(this)'><output>0</output></label>
+  <label class='row'><span>White point</span><input type='range' id='wp' min='1' max='255' value='255' oninput='rowInput(this)'><output>255</output></label>
+  <label class='row'><span>Threshold</span><input type='range' id='thr' min='1' max='254' value='128' oninput='rowInput(this)'><output>128</output></label>
+  <div class='hint'>Threshold only affects "Threshold" mode. Black/White point re-map the tonal range for stronger blacks &amp; cleaner whites.</div>
+
+  <label class='opt'><input type='checkbox' id='autoLv' checked onchange='scheduleRender()'> Auto levels</label>
+  <label class='opt'><input type='checkbox' id='invertOn' onchange='scheduleRender()'> Invert</label><br>
+  <button onclick='resetAdjust()'>Reset Adjustments</button>
+  <button onclick='uploadBitmap()' style='background:green;'>Push to OLED</button>
+  <button onclick="fetch('/del_anim').then(()=>alert('GIF deleted (static image stays)'))" style='background:red;'>Delete GIF</button>
+  <div id='upProg'><progress id='upBar' value='0' max='1'></progress><div class='hint' id='upTxt'></div></div>
+</div>
+
+<div class='card'><h3>Responsive To-Do List</h3>
+  <form action='/add_todo' method='GET'>
+    <input type='text' name='task' placeholder='New task...'>
+    <input type='submit' value='Add'>
+  </form>
+  <div style="margin-top: 10px; text-align: left;">
+    <button onclick="fetch('/clear_todo').then(() => location.reload())" class="del-btn" style="width: 100%;">Clear All Tasks</button>
+  </div>
+</div>
+
+<div class='card'><h3>OLED Animations</h3>
+  <button onclick="fetch('/anim?style=Stars')">Stars</button>
+  <button onclick="fetch('/anim?style=Moon')">Moon</button>
+  <button onclick="fetch('/anim?style=DaySky')">Day Sky</button>
+  <button onclick="fetch('/anim?style=LofiGarden')">Lofi Garden</button>
+</div>
+
+<script>
+function toggleTheme() {
+  document.body.classList.toggle('dark');
+  localStorage.setItem('theme', document.body.classList.contains('dark') ? 'dark' : 'light');
+}
+if(localStorage.getItem('theme') === 'dark') { document.body.classList.add('dark'); }
+
+function setMode(m) {
+  fetch('/set_mode?m=' + m);
+}
+
+setInterval(() => {
+  fetch('/status').then(res => res.json()).then(data => {
+    let mins = Math.floor(data.sw_sec / 60).toString().padStart(2, '0');
+    let secs = (data.sw_sec % 60).toString().padStart(2, '0');
+    document.getElementById('sw-display').innerText = mins + ":" + secs;
+  }).catch(err => {});
+}, 1000);
+
+// Pair each slider with an accurate numeric input
+function rowInput(el) {
+  var row = el.parentElement;
+  var out = row.querySelector('output');
+  if (out) out.value = el.value;
+  var r = row.querySelector('input[type=range]');
+  var n = row.querySelector('input[type=number]');
+  if (r && n && el !== r) r.value = el.value;
+  if (r && n && el !== n) n.value = el.value;
+  scheduleRender();
+}
+function bindPairs() {
+  [['bri',1],['con',1],['gam',0.05],['sat',5],['shp',0.1],['bp',1],['wp',1],['thr',1]].forEach(function(p) {
+    var r = $(p[0]);
+    if (!r) return;
+    var n = document.createElement('input');
+    n.type = 'number'; n.className = 'num'; n.min = r.min; n.max = r.max;
+    n.step = p[1]; n.value = r.value;
+    n.oninput = function() { rowInput(n); };
+    r.after(n);
+  });
+}
+
+// ---------------- CROP + IMAGE UPLOAD ----------------
+var srcImg = null;                       // white-backed work canvas (max 1600px)
+var cropC = document.getElementById('cropper');
+var cropCtx = cropC.getContext('2d');
+var crop = {x:0, y:0, w:0, h:0};         // crop box in cropper-canvas px
+var dragMode = null, dragStart = null, dsx = 0, dsy = 0;
+var MIN = 16, HIT = 12;
+var baseLin = null, baseChroma = null, baseSrc = null, baseDirty = true, rafPending = false;
+var gifFrames = [], curFrame = 0, playTimer = null, updatingCropNums = false;
+var MAX_FRAMES = 100;
+
+function $(id) { return document.getElementById(id); }
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+function isLocked() { return $('lockRatio').checked; }
+
+// sRGB <-> linear light
+var TO_LIN = new Float32Array(256);
+for (let i = 0; i < 256; i++) {
+  let c = i / 255;
+  TO_LIN[i] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+function linToSrgb255(l) {
+  l = l < 0 ? 0 : (l > 1 ? 1 : l);
+  return 255 * (l <= 0.0031308 ? 12.92 * l : 1.055 * Math.pow(l, 1 / 2.4) - 0.055);
+}
+
+function drawTo(src, sx, sy, sw, sh, dw, dh) {
+  var c = document.createElement('canvas');
+  c.width = dw; c.height = dh;
+  var g = c.getContext('2d');
+  g.imageSmoothingEnabled = true;
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(src, sx, sy, sw, sh, 0, 0, dw, dh);
+  return c;
+}
+
+// Shrinks big images in halving steps onto a white background (fixes transparent PNGs/GIFs too)
+function toWork(img, maxW, maxH) {
+  maxW = maxW || 1600; maxH = maxH || 1600;
+  var w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+  var k = Math.min(1, maxW / w, maxH / h);
+  var tw = Math.max(1, Math.round(w * k)), th = Math.max(1, Math.round(h * k));
+  var cur = img, cw = w, ch = h;
+  do {
+    var nw = Math.max(tw, Math.ceil(cw / 2)), nh = Math.max(th, Math.ceil(ch / 2));
+    var c = document.createElement('canvas');
+    c.width = nw; c.height = nh;
+    var g = c.getContext('2d');
+    g.fillStyle = '#fff'; g.fillRect(0, 0, nw, nh);
+    g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+    g.drawImage(cur, 0, 0, cw, ch, 0, 0, nw, nh);
+    cur = c; cw = nw; ch = nh;
+  } while (cw > tw || ch > th);
+  return cur;
+}
+
+function loadImage(event) {
+  var f = event.target.files[0];
+  if (!f) return;
+  stopGifState();
+  if (/\.gif$/i.test(f.name) || f.type === 'image/gif') {
+    var r = new FileReader();
+    r.onload = function() {
+      try { loadGif(new Uint8Array(r.result)); }
+      catch (e) { alert('GIF decode failed: ' + e.message); }
+    };
+    r.readAsArrayBuffer(f);
+    return;
+  }
+  var url = URL.createObjectURL(f);
+  var img = new Image();
+  img.onload = function() {
+    srcImg = toWork(img);
+    URL.revokeObjectURL(url);
+    setupCropperUI();
+  };
+  img.onerror = function() { alert('Could not read that image'); };
+  img.src = url;
+}
+
+function setupCropperUI() {
+  var s = Math.min(320 / srcImg.width, 260 / srcImg.height);
+  cropC.width = Math.round(srcImg.width * s);
+  cropC.height = Math.round(srcImg.height * s);
+  cropC.style.display = 'block';
+  $('cropNums').style.display = 'flex';
+  $('gifControls').style.display = gifFrames.length ? 'block' : 'none';
+  resetCrop();
+}
+
+// ---------------- GIF DECODER (pure JS, no dependencies) ----------------
+function lzwDecode(minCodeSize, data, expectedLen) {
+  var clearCode = 1 << minCodeSize;
+  var eoiCode = clearCode + 1;
+  var codeSize = minCodeSize + 1;
+  var dict = new Array(4096);
+  var nextCode = eoiCode + 1;
+  var totalBits = data.length * 8;
+  var bitPos = 0, prev = null;
+  var out = [];
+
+  function resetDict() {
+    for (var i = 0; i < 4096; i++) dict[i] = null;
+    for (var i = 0; i < clearCode; i++) dict[i] = [i];
+    dict[clearCode] = [];
+    codeSize = minCodeSize + 1;
+    nextCode = eoiCode + 1;
+  }
+  resetDict();
+
+  function readCode() {
+    if (bitPos + codeSize > totalBits) return -1;
+    var code = 0;
+    for (var i = 0; i < codeSize; i++) {
+      var bi = bitPos + i;
+      code |= ((data[bi >> 3] >> (bi & 7)) & 1) << i;
+    }
+    bitPos += codeSize;
+    return code;
+  }
+
+  while (out.length < expectedLen) {
+    var code = readCode();
+    if (code === -1 || code === eoiCode) break;
+    if (code === clearCode) { resetDict(); prev = null; continue; }
+    var entry;
+    if (code < nextCode && dict[code]) entry = dict[code];
+    else if (code === nextCode && prev) entry = prev.concat(prev[0]);
+    else break;
+    for (var i = 0; i < entry.length; i++) out.push(entry[i]);
+    if (prev) {
+      dict[nextCode] = prev.concat(entry[0]);
+      nextCode++;
+      if (nextCode === (1 << codeSize) && codeSize < 12) codeSize++;
+    }
+    prev = entry;
+  }
+  return out;
+}
+
+function deinterlace(px, w, h) {
+  var out = new Uint8Array(w * h);
+  var passDef = [[0,8],[4,8],[2,4],[1,2]];
+  var s = 0;
+  for (var pi = 0; pi < 4; pi++) {
+    var y = passDef[pi][0], st = passDef[pi][1];
+    for (; y < h; y += st) {
+      out.set(px.subarray(s, s + w), y * w);
+      s += w;
+    }
+  }
+  return out;
+}
+
+function decodeGif(u8) {
+  if (u8[0] !== 0x47 || u8[1] !== 0x49 || u8[2] !== 0x46) throw new Error('not a GIF file');
+  var p = 6;
+  var w = u8[p] | (u8[p+1] << 8); var h = u8[p+2] | (u8[p+3] << 8); p += 4;
+  var packed = u8[p++];
+  p += 2; // bg color + aspect
+  var gct = null;
+  if (packed & 0x80) {
+    var gn = 1 << ((packed & 7) + 1);
+    gct = [];
+    for (var i = 0; i < gn; i++) { gct.push([u8[p], u8[p+1], u8[p+2]]); p += 3; }
+  }
+  var frames = [];
+  var gce = { delay: 100, disposal: 0, trans: -1 };
+
+  while (p < u8.length) {
+    var sep = u8[p++];
+    if (sep === 0x21) {                       // extension
+      var label = u8[p++];
+      if (label === 0xF9) {                   // Graphic Control Extension
+        p++;                                  // block size (4)
+        var pk = u8[p++];
+        gce.disposal = (pk >> 2) & 7;
+        gce.delay = (u8[p] | (u8[p+1] << 8)) * 10; p += 2;
+        gce.trans = (pk & 1) ? u8[p] : -1; p++;
+        p++;                                  // terminator
+      } else {
+        while (p < u8.length) { var bs = u8[p++]; if (!bs) break; p += bs; }
+      }
+    } else if (sep === 0x2C) {                // image descriptor
+      var ix = u8[p] | (u8[p+1] << 8), iy = u8[p+2] | (u8[p+3] << 8);
+      var iw = u8[p+4] | (u8[p+5] << 8), ih = u8[p+6] | (u8[p+7] << 8);
+      var ipk = u8[p+8]; p += 9;
+      var lct = null;
+      if (ipk & 0x80) {
+        var ln = 1 << ((ipk & 7) + 1);
+        lct = [];
+        for (var i = 0; i < ln; i++) { lct.push([u8[p], u8[p+1], u8[p+2]]); p += 3; }
+      }
+      var interlaced = (ipk & 0x40) !== 0;
+      var minCode = u8[p++];
+      var chunks = [], total = 0;
+      while (p < u8.length) { var bs = u8[p++]; if (!bs) break; chunks.push([p, bs]); total += bs; p += bs; }
+      var lzw = new Uint8Array(total);
+      var off = 0;
+      for (var c = 0; c < chunks.length; c++) {
+        lzw.set(u8.subarray(chunks[c][0], chunks[c][0] + chunks[c][1]), off);
+        off += chunks[c][1];
+      }
+      var idx = lzwDecode(minCode, lzw, iw * ih);
+      if (interlaced) idx = deinterlace(idx, iw, ih);
+      var pal = lct || gct || [[0,0,0]];
+
+      var patch = document.createElement('canvas');
+      patch.width = iw; patch.height = ih;
+      var pctx = patch.getContext('2d');
+      var id = pctx.createImageData(iw, ih);
+      for (var pi = 0; pi < iw * ih; pi++) {
+        var ci = idx[pi] || 0;
+        if (ci === gce.trans) { id.data[pi*4+3] = 0; continue; }
+        var col = pal[ci] || [0,0,0];
+        id.data[pi*4] = col[0]; id.data[pi*4+1] = col[1]; id.data[pi*4+2] = col[2];
+        id.data[pi*4+3] = 255;
+      }
+      pctx.putImageData(id, 0, 0);
+      frames.push({ x: ix, y: iy, w: iw, h: ih, canvas: patch,
+                    delay: Math.max(20, gce.delay || 100), disposal: gce.disposal });
+      gce = { delay: 100, disposal: 0, trans: -1 };
+    } else if (sep === 0x3B) {
+      break;                                  // trailer
+    } else {
+      break;
+    }
+  }
+  return { w: w, h: h, frames: frames };
+}
+
+function loadGif(u8) {
+  var gif = decodeGif(u8);
+  if (!gif.frames.length) throw new Error('no frames found');
+
+  var full = document.createElement('canvas');
+  full.width = gif.w; full.height = gif.h;
+  var fx = full.getContext('2d');
+  fx.fillStyle = '#fff'; fx.fillRect(0, 0, gif.w, gif.h);
+
+  gifFrames = [];
+  var prevDisposal = 0, prev = null;
+  for (var fi = 0; fi < gif.frames.length; fi++) {
+    var f = gif.frames[fi];
+    if (prevDisposal === 2 && prev) {           // restore-to-background
+      fx.fillStyle = '#fff';
+      fx.fillRect(prev.x, prev.y, prev.w, prev.h);
+    }
+    fx.drawImage(f.canvas, f.x, f.y);
+    gifFrames.push({ work: toWork(full, 512, 256), delay: f.delay });
+    prevDisposal = f.disposal; prev = f;
+    if (gifFrames.length >= MAX_FRAMES) {
+      $('gifNote').innerText = 'Note: GIF truncated to first ' + MAX_FRAMES + ' frames.';
+      break;
+    }
+  }
+
+  curFrame = 0;
+  srcImg = gifFrames[0].work;
+  $('fDelay').value = gifFrames[0].delay;
+  $('gifNote').innerText = $('gifNote').innerText || (gifFrames.length + ' frames decoded.');
+  setupCropperUI();
+  syncFrameUI();
+  updatePlay();
+}
+
+function stopGifState() {
+  gifFrames = []; curFrame = 0;
+  clearTimeout(playTimer); playTimer = null;
+  $('playPrev').checked = false;
+  $('gifControls').style.display = 'none';
+  $('gifNote').innerText = '';
+}
+
+function syncFrameUI() {
+  if (!gifFrames.length) return;
+  updatingCropNums = false;
+  $('fIdx').value = curFrame + 1;
+  $('fTotal').innerText = gifFrames.length;
+}
+function jumpFrame(v) {
+  if (!gifFrames.length) return;
+  curFrame = clamp((parseInt(v) || 1) - 1, 0, gifFrames.length - 1);
+  baseDirty = true;
+  scheduleRender();
+}
+function stepFrame(d) {
+  if (!gifFrames.length) return;
+  curFrame = (curFrame + d + gifFrames.length) % gifFrames.length;
+  baseDirty = true;
+  syncFrameUI();
+  scheduleRender();
+}
+function updatePlay() {
+  clearTimeout(playTimer); playTimer = null;
+  if ($('playPrev').checked && gifFrames.length > 1) {
+    playTimer = setTimeout(function() {
+      curFrame = (curFrame + 1) % gifFrames.length;
+      baseDirty = true;
+      syncFrameUI();
+      scheduleRender();
+      updatePlay();
+    }, Math.max(20, parseInt($('fDelay').value) || 100));
+  }
+}
+
+function cropChanged() { baseDirty = true; scheduleRender(); }
+function scheduleRender() {
+  if (rafPending) return;
+  rafPending = true;
+  requestAnimationFrame(function() { rafPending = false; renderPreview(); });
+}
+
+function resetCrop() {
+  if (!srcImg) return;
+  crop = {x:0, y:0, w:cropC.width, h:cropC.height};
+  enforceLock();
+  drawCrop();
+  cropChanged();
+}
+
+function enforceLock() {
+  if (!isLocked()) return;
+  var w = crop.w, h = crop.h;
+  if (w / h > 2) w = h * 2; else h = w / 2;
+  crop.w = w; crop.h = h;
+  crop.x = clamp(crop.x, 0, cropC.width - w);
+  crop.y = clamp(crop.y, 0, cropC.height - h);
+}
+
+function toggleLock() {
+  if (!srcImg) return;
+  enforceLock();
+  drawCrop();
+  cropChanged();
+}
+
+function handlePoints() {
+  var c = crop, mx = c.x + c.w / 2, my = c.y + c.h / 2, r = c.x + c.w, b = c.y + c.h;
+  return [[c.x,c.y],[mx,c.y],[r,c.y],[c.x,my],[r,my],[c.x,b],[mx,b],[r,b]];
+}
+
+function drawCrop() {
+  var W = cropC.width, H = cropC.height, c = crop, g = cropCtx;
+  g.clearRect(0, 0, W, H);
+  g.drawImage(srcImg, 0, 0, W, H);
+
+  g.fillStyle = 'rgba(0,0,0,0.6)';
+  g.fillRect(0, 0, W, c.y);
+  g.fillRect(0, c.y + c.h, W, H - c.y - c.h);
+  g.fillRect(0, c.y, c.x, c.h);
+  g.fillRect(c.x + c.w, c.y, W - c.x - c.w, c.h);
+
+  g.strokeStyle = '#fff';
+  g.lineWidth = 1.5;
+  g.strokeRect(c.x + 0.5, c.y + 0.5, c.w - 1, c.h - 1);
+
+  g.strokeStyle = 'rgba(255,255,255,0.35)';
+  g.lineWidth = 1;
+  g.beginPath();
+  for (var i = 1; i <= 2; i++) {
+    g.moveTo(c.x + c.w * i / 3, c.y); g.lineTo(c.x + c.w * i / 3, c.y + c.h);
+    g.moveTo(c.x, c.y + c.h * i / 3); g.lineTo(c.x + c.w, c.y + c.h * i / 3);
+  }
+  g.stroke();
+
+  g.fillStyle = '#0d6efd';
+  g.strokeStyle = '#fff';
+  handlePoints().forEach(function(p) {
+    g.fillRect(p[0] - 4, p[1] - 4, 8, 8);
+    g.strokeRect(p[0] - 4, p[1] - 4, 8, 8);
+  });
+
+  updatingCropNums = true;
+  $('cx').value = Math.round(c.x); $('cy').value = Math.round(c.y);
+  $('cw').value = Math.round(c.w); $('ch').value = Math.round(c.h);
+  $('cx').max = W; $('cy').max = H;
+  updatingCropNums = false;
+}
+
+['cx','cy','cw','ch'].forEach(function(id) {
+  document.addEventListener('DOMContentLoaded', function() {
+    $(id).oninput = cropNumInput;
+  });
+});
+function cropNumInput() {
+  if (updatingCropNums || !srcImg) return;
+  var x = clamp(parseInt($('cx').value) || 0, 0, cropC.width - MIN);
+  var y = clamp(parseInt($('cy').value) || 0, 0, cropC.height - MIN);
+  var w = clamp(parseInt($('cw').value) || MIN, MIN, cropC.width - x);
+  var h = clamp(parseInt($('ch').value) || MIN, MIN, cropC.height - y);
+  crop = {x:x, y:y, w:w, h:h};
+  enforceLock();
+  drawCrop();
+  cropChanged();
+}
+
+function pos(e) {
+  var r = cropC.getBoundingClientRect();
+  return [
+    (e.clientX - r.left - cropC.clientLeft) * cropC.width / cropC.clientWidth,
+    (e.clientY - r.top - cropC.clientTop) * cropC.height / cropC.clientHeight
+  ];
+}
+
+function hitTest(px, py) {
+  var c = crop, r = c.x + c.w, b = c.y + c.h;
+  var nearL = Math.abs(px - c.x) <= HIT, nearR = Math.abs(px - r) <= HIT;
+  var nearT = Math.abs(py - c.y) <= HIT, nearB = Math.abs(py - b) <= HIT;
+  var inX = px >= c.x - HIT && px <= r + HIT;
+  var inY = py >= c.y - HIT && py <= b + HIT;
+  var m = '';
+  if (inX && nearT) m += 'n'; else if (inX && nearB) m += 's';
+  if (inY && nearL) m += 'w'; else if (inY && nearR) m += 'e';
+  if (m) return m;
+  if (px > c.x && px < r && py > c.y && py < b) return 'move';
+  return 'draw';
+}
+
+function cursorFor(m) {
+  if (m === 'move') return 'move';
+  if (m === 'draw') return 'crosshair';
+  if (m === 'n' || m === 's') return 'ns-resize';
+  if (m === 'e' || m === 'w') return 'ew-resize';
+  if (m === 'nw' || m === 'se') return 'nwse-resize';
+  return 'nesw-resize';
+}
+
+cropC.addEventListener('pointerdown', function(e) {
+  if (!srcImg) return;
+  e.preventDefault();
+  cropC.setPointerCapture(e.pointerId);
+  var p = pos(e);
+  dsx = p[0]; dsy = p[1];
+  dragMode = hitTest(p[0], p[1]);
+  dragStart = {x:crop.x, y:crop.y, w:crop.w, h:crop.h};
+});
+
+cropC.addEventListener('pointermove', function(e) {
+  if (!srcImg) return;
+  var p = pos(e), px = p[0], py = p[1];
+  var W = cropC.width, H = cropC.height;
+
+  if (!dragMode) {
+    cropC.style.cursor = cursorFor(hitTest(px, py));
+    return;
+  }
+  e.preventDefault();
+  var s = dragStart, lock = isLocked();
+
+  if (dragMode === 'move') {
+    crop = {
+      x: clamp(s.x + (px - dsx), 0, W - s.w),
+      y: clamp(s.y + (py - dsy), 0, H - s.h),
+      w: s.w, h: s.h
+    };
+  } else if (dragMode === 'draw') {
+    var x0 = dsx, y0 = dsy;
+    var x1 = clamp(px, 0, W), y1 = clamp(py, 0, H);
+    if (lock) {
+      var ww = Math.abs(x1 - x0), hh = ww / 2;
+      y1 = y0 + (y1 >= y0 ? hh : -hh);
+      if (y1 < 0 || y1 > H) return;
+    }
+    crop = {x:Math.min(x0, x1), y:Math.min(y0, y1), w:Math.abs(x1 - x0), h:Math.abs(y1 - y0)};
+  } else {
+    var L = s.x, T = s.y, R = s.x + s.w, B = s.y + s.h;
+    var hasW = dragMode.indexOf('w') >= 0, hasE = dragMode.indexOf('e') >= 0;
+    var hasN = dragMode.indexOf('n') >= 0, hasS = dragMode.indexOf('s') >= 0;
+    if (hasW) L = clamp(px, 0, R - MIN);
+    if (hasE) R = clamp(px, L + MIN, W);
+    if (hasN) T = clamp(py, 0, B - MIN);
+    if (hasS) B = clamp(py, T + MIN, H);
+    if (lock) {
+      if (hasW || hasE) {
+        var nh = (R - L) / 2;
+        if (hasN) T = B - nh; else B = T + nh;
+      } else {
+        R = L + (B - T) * 2;
+      }
+      if (T < 0 || B > H || L < 0 || R > W) return;
+    }
+    crop = {x:L, y:T, w:R - L, h:B - T};
+  }
+  drawCrop();
+  cropChanged();
+});
+
+function endDrag(e) {
+  if (!dragMode) return;
+  if (dragMode === 'draw' && (crop.w < MIN || crop.h < MIN)) crop = dragStart;
+  dragMode = null;
+  drawCrop();
+  cropChanged();
+}
+cropC.addEventListener('pointerup', endDrag);
+cropC.addEventListener('pointercancel', endDrag);
+
+// ---------------- HIGH-QUALITY RESAMPLING ----------------
+// Exact area-average (box) resize of a single-channel float image
+function areaResize(src, sw, sh, dw, dh) {
+  var tmp = new Float32Array(dw * sh), out = new Float32Array(dw * dh);
+  var xr = sw / dw, yr = sh / dh;
+  for (let dx = 0; dx < dw; dx++) {
+    let s0 = dx * xr, s1 = s0 + xr, i0 = Math.floor(s0), i1 = Math.min(sw, Math.ceil(s1));
+    for (let y = 0; y < sh; y++) {
+      let sum = 0, ws = 0;
+      for (let i = i0; i < i1; i++) {
+        let w = Math.min(i + 1, s1) - Math.max(i, s0);
+        if (w <= 0) continue;
+        sum += src[y * sw + i] * w; ws += w;
+      }
+      tmp[y * dw + dx] = ws ? sum / ws : 0;
+    }
+  }
+  for (let dy = 0; dy < dh; dy++) {
+    let s0 = dy * yr, s1 = s0 + yr, j0 = Math.floor(s0), j1 = Math.min(sh, Math.ceil(s1));
+    for (let x = 0; x < dw; x++) {
+      let sum = 0, ws = 0;
+      for (let j = j0; j < j1; j++) {
+        let w = Math.min(j + 1, s1) - Math.max(j, s0);
+        if (w <= 0) continue;
+        sum += tmp[j * dw + x] * w; ws += w;
+      }
+      out[dy * dw + x] = ws ? sum / ws : 0;
+    }
+  }
+  return out;
+}
+
+// Crop -> staged shrink -> linear-light luminance + chroma -> exact 128x64 average
+function computeBase(srcCanvas) {
+  var kx = srcCanvas.width / cropC.width, ky = srcCanvas.height / cropC.height;
+  var cx = crop.x * kx, cy = crop.y * ky, cW = crop.w * kx, cH = crop.h * ky;
+  cW = Math.min(cW, srcCanvas.width - cx);
+  cH = Math.min(cH, srcCanvas.height - cy);
+  var cur = srcCanvas;
+  while (cW > 512 || cH > 256) {
+    var nw = cW > 512 ? Math.max(512, Math.ceil(cW / 2)) : Math.max(128, Math.ceil(cW));
+    var nh = cH > 256 ? Math.max(256, Math.ceil(cH / 2)) : Math.max(64, Math.ceil(cH));
+    cur = drawTo(cur, cx, cy, cW, cH, nw, nh);
+    cx = 0; cy = 0; cW = nw; cH = nh;
+  }
+  var fw = Math.max(128, Math.round(cW)), fh = Math.max(64, Math.round(cH));
+  var fin = drawTo(cur, cx, cy, cW, cH, fw, fh);
+  var px = fin.getContext('2d').getImageData(0, 0, fw, fh).data;
+  var lum = new Float32Array(fw * fh);
+  baseChroma = new Float32Array(fw * fh);
+  for (let i = 0; i < fw * fh; i++) {
+    var r = TO_LIN[px[i*4]], g = TO_LIN[px[i*4+1]], b = TO_LIN[px[i*4+2]];
+    lum[i] = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    baseChroma[i] = Math.max(r, g, b) - Math.min(r, g, b);
+  }
+  baseLin = areaResize(lum, fw, fh, 128, 64);
+  // chroma must be resized with the same filter so it stays aligned with baseLin
+  baseChroma = areaResize(baseChroma, fw, fh, 128, 64);
+}
+
+// ---------------- DITHERING ----------------
+// [dx, dy, weight] + divisor
+var KERNELS = {
+  fs:     {d: 16, k: [[1,0,7],[-1,1,3],[0,1,5],[1,1,1]]},
+  atk:    {d: 8,  k: [[1,0,1],[2,0,1],[-1,1,1],[0,1,1],[1,1,1],[0,2,1]]},
+  jjn:    {d: 48, k: [[1,0,7],[2,0,5],[-2,1,3],[-1,1,5],[0,1,7],[1,1,5],[2,1,3],[-2,2,1],[-1,2,3],[0,2,5],[1,2,3],[2,2,1]]},
+  stucki: {d: 42, k: [[1,0,8],[2,0,4],[-2,1,2],[-1,1,4],[0,1,8],[1,1,4],[2,1,2],[-2,2,1],[-1,2,2],[0,2,4],[1,2,2],[2,2,1]]}
+};
+
+function makeBayer(n) {
+  var m = [[0]];
+  while (m.length < n) {
+    var s = m.length, r = [];
+    for (let i = 0; i < s * 2; i++) {
+      r[i] = [];
+      for (let j = 0; j < s * 2; j++) {
+        r[i][j] = 4 * m[i % s][j % s] + [[0, 2], [3, 1]][i >= s ? 1 : 0][j >= s ? 1 : 0];
+      }
+    }
+    m = r;
+  }
+  return m;
+}
+var BAYER = makeBayer(8);
+
+// Full black/white conversion pipeline. Returns 1024 bytes (1 bit per pixel, set = lit).
+function computeBits(srcCanvas) {
+  if (baseSrc !== srcCanvas || baseDirty) { computeBase(srcCanvas); baseSrc = srcCanvas; baseDirty = false; }
+
+  var W = 128, H = 64, N = W * H;
+  var g = new Float32Array(N);
+
+  // Saturation boost in linear light: colorful regions get pushed toward black/white
+  // extremes so colored subjects stay recognizable on a 1-bit display
+  var sat = +$('sat').value;
+  for (let i = 0; i < N; i++) {
+    var boost = 1 + (sat / 100) * 3 * baseChroma[i];
+    g[i] = linToSrgb255(0.5 + (baseLin[i] - 0.5) * boost);
+  }
+
+  // Auto levels: stretch 0.5%..99.5% percentiles to full range
+  if ($('autoLv').checked) {
+    var hist = new Uint32Array(256);
+    for (let i = 0; i < N; i++) hist[Math.min(255, Math.round(g[i]))]++;
+    var lo = 0, hi = 255, acc = 0;
+    var cut = Math.max(1, Math.floor(N * 0.005));
+    for (lo = 0; lo < 255; lo++) { acc += hist[lo]; if (acc >= cut) break; }
+    acc = 0;
+    for (hi = 255; hi > 0; hi--) { acc += hist[hi]; if (acc >= cut) break; }
+    if (hi - lo > 8) {
+      for (let i = 0; i < N; i++) g[i] = clamp((g[i] - lo) * 255 / (hi - lo), 0, 255);
+    }
+  }
+
+  // Brightness / contrast / gamma
+  var bri = +$('bri').value * 2, con = +$('con').value * 2, gam = +$('gam').value;
+  var cf = (259 * (con + 255)) / (255 * (259 - con));
+  for (let i = 0; i < N; i++) {
+    let v = clamp(cf * (g[i] - 128) + 128 + bri, 0, 255);
+    if (gam !== 1) v = 255 * Math.pow(v / 255, 1 / gam);
+    g[i] = v;
+  }
+
+  // Black/white point re-map: deeper blacks, cleaner whites
+  var bp = +$('bp').value, wp = +$('wp').value;
+  if (wp <= bp) wp = bp + 1;
+  if (bp > 0 || wp < 255) {
+    for (let i = 0; i < N; i++) g[i] = clamp((g[i] - bp) * 255 / (wp - bp), 0, 255);
+  }
+
+  // Detail-preserving unsharp mask: full strength on edges, gentle on flat areas
+  var shp = +$('shp').value;
+  if (shp > 0) {
+    var bl = new Float32Array(N);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        let s = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            let xx = clamp(x + dx, 0, W - 1), yy = clamp(y + dy, 0, H - 1);
+            s += g[yy * W + xx] * (2 - Math.abs(dx)) * (2 - Math.abs(dy));
+          }
+        }
+        bl[y * W + x] = s / 16;
+      }
+    }
+    for (let i = 0; i < N; i++) {
+      let d = g[i] - bl[i];
+      // flat regions get 0.35x sharpening (no gritty noise), edges get up to 1x
+      let boost2 = 0.35 + 0.65 * Math.min(1, Math.abs(d) / 20);
+      g[i] = clamp(g[i] + shp * boost2 * d, 0, 255);
+    }
+  }
+
+  if ($('invertOn').checked) for (let i = 0; i < N; i++) g[i] = 255 - g[i];
+
+  // Quantize to 1-bit (1 = lit pixel)
+  var algo = $('algo').value, out = new Uint8Array(1024);
+  if (algo === 'thr') {
+    var t = +$('thr').value;
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        if (g[y * W + x] >= t) out[y * 16 + (x >> 3)] |= (0x80 >> (x & 7));
+      }
+    }
+  } else if (algo === 'bayer') {
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        let t = (BAYER[y & 7][x & 7] + 0.5) / 64 * 255;
+        if (g[y * W + x] > t) out[y * 16 + (x >> 3)] |= (0x80 >> (x & 7));
+      }
+    }
+  } else {
+    var K = KERNELS[algo];
+    for (let y = 0; y < H; y++) {
+      let ltr = (y % 2 === 0);                 // serpentine scan
+      for (let xi = 0; xi < W; xi++) {
+        let x = ltr ? xi : W - 1 - xi;
+        let i = y * W + x, old = g[i], nw = old >= 128 ? 255 : 0;
+        if (nw) out[y * 16 + (x >> 3)] |= (0x80 >> (x & 7));
+        let err = old - nw;
+        for (let k = 0; k < K.k.length; k++) {
+          let e = K.k[k];
+          let nx = x + (ltr ? e[0] : -e[0]), ny = y + e[1];
+          if (nx < 0 || nx >= W || ny >= H) continue;
+          g[ny * W + nx] += err * e[2] / K.d;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function renderPreview() {
+  if (!srcImg || crop.w < 1 || crop.h < 1) return;
+  var src = gifFrames.length ? gifFrames[curFrame].work : srcImg;
+  var bits = computeBits(src);
+
+  var ctx = $('preview').getContext('2d');
+  var id = ctx.createImageData(128, 64);
+  for (let y = 0; y < 64; y++) {
+    for (let x = 0; x < 128; x++) {
+      var lit = (bits[y * 16 + (x >> 3)] >> (7 - (x & 7))) & 1;
+      var v = lit ? 255 : 0;
+      var o = (y * 128 + x) * 4;
+      id.data[o] = id.data[o+1] = id.data[o+2] = v;
+      id.data[o+3] = 255;
+    }
+  }
+  ctx.putImageData(id, 0, 0);
+  syncFrameUI();
+}
+
+function resetAdjust() {
+  [['bri', 0], ['con', 0], ['gam', 1], ['sat', 0], ['shp', 0.5], ['bp', 0], ['wp', 255], ['thr', 128]].forEach(function(p) {
+    var e = $(p[0]);
+    e.value = p[1];
+    var row = e.parentElement;
+    var out = row.querySelector('output');
+    if (out) out.value = p[1];
+    var n = row.querySelector('input[type=number]');
+    if (n) n.value = p[1];
+  });
+  $('autoLv').checked = true;
+  $('invertOn').checked = false;
+  $('algo').value = 'fs';
+  scheduleRender();
+}
+
+function showProgress(f, msg) {
+  $('upProg').style.display = 'block';
+  $('upBar').value = f;
+  $('upTxt').innerText = msg || '';
+}
+function hideProgress() {
+  $('upProg').style.display = 'none';
+  $('upBar').value = 0;
+}
+
+function uploadBitmap() {
+  if (!srcImg) { alert('Choose an image first!'); return; }
+  if (gifFrames.length) { uploadGif(); return; }
+
+  var bits = computeBits(srcImg);
+  let hexStr = "";
+  for (let i = 0; i < bits.length; i++) {
+    hexStr += bits[i].toString(16).padStart(2, '0');
+  }
+
+  fetch('/upload_hex', {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain' },
+    body: hexStr
+  })
+  .then(res => alert(res.ok ? 'Image synced to OLED!' : 'Upload failed!'))
+  .catch(err => alert('Network error!'));
+}
+
+async function uploadGif() {
+  var delay = clamp(parseInt($('fDelay').value) || 100, 20, 5000);
+  var n = gifFrames.length;
+  var total = new Uint8Array(4 + n * 1024);
+  total[0] = delay & 255; total[1] = (delay >> 8) & 255;
+  total[2] = n & 255;     total[3] = (n >> 8) & 255;
+
+  showProgress(0.02, 'Rendering 1/' + n + ' frames...');
+  for (var i = 0; i < n; i++) {
+    total.set(computeBits(gifFrames[i].work), 4 + i * 1024);
+    showProgress(0.02 + 0.48 * (i + 1) / n, 'Rendering ' + (i + 1) + '/' + n + ' frames...');
+    await new Promise(function(r) { setTimeout(r, 0); });  // keep UI alive
+  }
+
+  var CHUNK = 8192, off = 0, first = true;
+  try {
+    while (off < total.length) {
+      var part = total.subarray(off, Math.min(off + CHUNK, total.length));
+      var hex = '';
+      for (var j = 0; j < part.length; j++) hex += part[j].toString(16).padStart(2, '0');
+      var res = await fetch(first ? '/upload_anim' : '/upload_anim?append=1', {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body: hex
+      });
+      if (!res.ok) throw new Error('chunk upload failed');
+      off += CHUNK; first = false;
+      showProgress(0.5 + 0.5 * off / total.length, 'Uploading ' + Math.round(100 * off / total.length) + '%...');
+    }
+    showProgress(1, 'Done!');
+    alert('GIF synced to OLED! (' + n + ' frames @ ' + delay + 'ms)');
+  } catch (e) {
+    alert('Upload failed: ' + e.message);
+  }
+  hideProgress();
+}
+
+bindPairs();
+</script>
+</body>
+</html>
+)rawliteral";
+
+void handleRoot() {
+  server.send_P(200, "text/html", INDEX_HTML);
+}
+void handleSetMode() {
+  if (server.hasArg("m")) activeMode = server.arg("m").toInt();
+  server.send(204);
+}
+
+void handlePomodoroConfig() {
+  if (server.hasArg("work")) pomoTotalSecs = server.arg("work").toInt() * 60;
+  if (server.hasArg("break")) pomoBreakSecs = server.arg("break").toInt() * 60;
+  server.sendHeader("Location", "/"); server.send(303);
+}
+
+void handleSetMarquee() {
+  if (server.hasArg("text")) {
+    marqueeText = server.arg("text") + " --- ";
+    marqueeX = 128;
+  }
+  activeMode = 3; 
+  server.sendHeader("Location", "/"); server.send(303);
+}
+
+void handleHexUpload() {
+  if (server.hasArg("plain")) {
+    String hexPayload = server.arg("plain");
+    if (hexPayload.length() >= 2048) { // 1024 bytes * 2 hex chars
+      LittleFS.remove("/logo.raw");
+      File f = LittleFS.open("/logo.raw", "w");
+      if (f) {
+        for (int i = 0; i < 2048; i += 2) {
+          char buf[3] = { hexPayload[i], hexPayload[i + 1], 0 };
+          uint8_t b = (uint8_t)strtol(buf, NULL, 16);
+          f.write(b);
+        }
+        f.close();
+        LittleFS.remove("/logo.anim"); // static image replaces GIF
+        activeMode = 4;
+        server.send(200, "text/plain", "OK");
+        return;
+      }
+    }
+  }
+  server.send(400, "text/plain", "Bad Request");
+}
+
+// Chunked animated-frame upload.
+// File format "/logo.anim": [delayMs u16 LE][frameCount u16 LE][frameCount x 1024 bytes]
+// First request creates the file, subsequent requests (?append=1) append.
+void handleAnimUpload() {
+  if (!server.hasArg("plain")) { server.send(400, "text/plain", "no body"); return; }
+  String hexPayload = server.arg("plain");
+  if (hexPayload.length() == 0 || (hexPayload.length() % 2) != 0) {
+    server.send(400, "text/plain", "bad hex");
+    return;
+  }
+  File f = LittleFS.open("/logo.anim", server.hasArg("append") ? "a" : "w");
+  if (!f) { server.send(500, "text/plain", "fs fail"); return; }
+  for (unsigned int i = 0; i + 1 < hexPayload.length(); i += 2) {
+    char buf[3] = { hexPayload[i], hexPayload[i + 1], 0 };
+    f.write((uint8_t)strtol(buf, NULL, 16));
+  }
+  f.close();
+  activeMode = 4;
+  server.send(200, "text/plain", "OK");
+}
+
+void handleAddTodo() {
+  if (server.hasArg("task") && server.arg("task").length() > 0) {
+    todoList.push_back(server.arg("task"));
+  }
+  server.sendHeader("Location", "/"); server.send(303);
+}
+
+void handleDeleteTodo() {
+  if (server.hasArg("id")) {
+    int id = server.arg("id").toInt();
+    if (id >= 0 && id < todoList.size()) {
+      todoList.erase(todoList.begin() + id);
+    }
+  }
+  server.send(204);
+}
+
+void handleClearTodo() {
+  todoList.clear();
+  server.sendHeader("Location", "/"); server.send(303);
+}
+
+void handleAnim() {
+  if (server.hasArg("style")) currentAnimation = server.arg("style");
+  activeMode = 6; 
+  server.sendHeader("Location", "/"); server.send(303);
+}
