@@ -24,7 +24,7 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 ESP8266WebServer server(80);
 
 // App States (0: Clock, 1: Stopwatch, 2: Pomodoro, 3: Marquee, 4: Image/GIF, 5: Todo, 6: Animation)
-int activeMode = 0; 
+int activeMode = 0;
 
 // Stopwatch Variables
 bool swRunning = false;
@@ -34,8 +34,8 @@ unsigned long swElapsedSeconds = 0;
 // Pomodoro Variables (in seconds)
 bool pomoRunning = false;
 bool isWorkPhase = true;
-unsigned long pomoTotalSecs = 25 * 60; 
-unsigned long pomoBreakSecs = 5 * 60;  
+unsigned long pomoTotalSecs = 25 * 60;
+unsigned long pomoBreakSecs = 5 * 60;
 unsigned long pomoEndMillis = 0;
 
 // Marquee Text
@@ -46,14 +46,58 @@ int marqueeX = 128;
 std::vector<String> todoList = {"Check build", "Fix wiring"};
 String currentAnimation = "Stars";
 
+// ---------------- IMAGE / GIF PLAYER ----------------
+// File "/logo.anim": [u16 frameCount][u16 reserved] then frameCount x ([u16 delayMs][1024 bytes bitmap])
+// A static image is simply a 1-frame animation.
+#define FRAME_REC 1026
+struct {
+  File f;
+  bool ok = false;
+  uint16_t count = 0, idx = 0;
+  unsigned long nextAt = 0;
+  unsigned long lastTry = 0;
+  uint8_t buf[1024];
+} anim;
+
+void animClose() {
+  if (anim.f) anim.f.close();
+  anim.ok = false;
+}
+
+bool animOpen() {
+  animClose();
+  anim.f = LittleFS.open("/logo.anim", "r");
+  if (!anim.f || anim.f.size() < 4) { animClose(); return false; }
+  uint8_t h[4];
+  anim.f.read(h, 4);
+  anim.count = h[0] | (h[1] << 8);
+  if (!anim.count || anim.f.size() < 4 + (size_t)anim.count * FRAME_REC) { animClose(); return false; }
+  anim.idx = 0;
+  anim.nextAt = 0;
+  anim.ok = true;
+  return true;
+}
+
+void animStep() {
+  if (millis() < anim.nextAt) return;
+  anim.f.seek(4 + (size_t)anim.idx * FRAME_REC, SeekSet);
+  uint8_t d[2];
+  anim.f.read(d, 2);
+  anim.f.read(anim.buf, 1024);
+  unsigned int ms = d[0] | (d[1] << 8);
+  anim.nextAt = millis() + (ms < 20 ? 20 : ms);
+  anim.idx = (anim.idx + 1) % anim.count;
+}
+
 // Function Prototypes
 void handleRoot();
 void handleStatusJSON();
 void handleSetMode();
 void handlePomodoroConfig();
 void handleSetMarquee();
-void handleHexUpload();
-void handleAnimUpload();
+void handleAnimUploadData();
+void handleAnimUploadDone();
+void handleFsInfo();
 void handleAddTodo();
 void handleDeleteTodo();
 void handleClearTodo();
@@ -70,6 +114,7 @@ void setup() {
     Serial.println(F("OLED init failed"));
     for (;;);
   }
+  Wire.setClock(800000);   // faster I2C = smoother GIFs (use 400000 if your OLED glitches)
 
   display.clearDisplay();
   display.setTextSize(1);
@@ -96,7 +141,7 @@ void setup() {
 
   // Web Server Routes
   server.on("/", handleRoot);
-  server.on("/status", handleStatusJSON); 
+  server.on("/status", handleStatusJSON);
   server.on("/set_mode", handleSetMode);
 
   server.on("/sw_start", []() { swRunning = true; swStartMillis = millis() - (swElapsedSeconds * 1000); server.send(204); });
@@ -104,22 +149,20 @@ void setup() {
   server.on("/sw_reset", []() { swRunning = false; swElapsedSeconds = 0; server.send(204); });
 
   server.on("/pomo_config", handlePomodoroConfig);
-  server.on("/pomo_start", []() { 
-    pomoRunning = true; 
-    isWorkPhase = true; 
-    pomoEndMillis = millis() + (pomoTotalSecs * 1000); 
-    server.send(204); 
+  server.on("/pomo_start", []() {
+    pomoRunning = true;
+    isWorkPhase = true;
+    pomoEndMillis = millis() + (pomoTotalSecs * 1000);
+    server.send(204);
   });
   server.on("/pomo_stop", []() { pomoRunning = false; server.send(204); });
 
   server.on("/set_marquee", handleSetMarquee);
 
-  // Static image uploader (1024-byte hex bitmap)
-  server.on("/upload_hex", HTTP_POST, handleHexUpload);
-
-  // Animated GIF frame uploader (chunked append)
-  server.on("/upload_anim", HTTP_POST, handleAnimUpload);
-  server.on("/del_anim", []() { LittleFS.remove("/logo.anim"); server.send(204); });
+  // Image + GIF: streaming binary upload straight to flash
+  server.on("/upload_anim", HTTP_POST, handleAnimUploadDone, handleAnimUploadData);
+  server.on("/fs_info", handleFsInfo);
+  server.on("/del_anim", []() { animClose(); LittleFS.remove("/logo.anim"); server.send(204); });
 
   server.on("/add_todo", handleAddTodo);
   server.on("/del_todo", handleDeleteTodo);
@@ -198,44 +241,23 @@ void loop() {
 
     marqueeX -= 2;
     if (marqueeX < -(int)(marqueeText.length() * 6)) {
-      marqueeX = 128; 
+      marqueeX = 128;
     }
-    delay(35); 
+    delay(35);
 
   } else if (activeMode == 4) {
-    // Mode 4: GIF animation (if /logo.anim exists) else static /logo.raw
-    bool playedAnim = false;
-
-    File animFile = LittleFS.open("/logo.anim", "r");
-    if (animFile && animFile.size() >= 4) {
-      uint8_t hdr[4];
-      animFile.read(hdr, 4);
-      unsigned int delayMs   = hdr[0] | (hdr[1] << 8);
-      unsigned int frameCnt  = hdr[2] | (hdr[3] << 8);
-      if (frameCnt > 0 && animFile.size() >= (long)(4 + (unsigned long)frameCnt * 1024)) {
-        unsigned int frameIdx = (millis() / (delayMs ? delayMs : 100)) % frameCnt;
-        animFile.seek(4 + (unsigned long)frameIdx * 1024, SeekSet);
-        uint8_t buf[1024];  // only ONE frame in RAM at a time
-        if (animFile.read(buf, 1024) == 1024) {
-          display.drawBitmap(0, 0, buf, 128, 64, SSD1306_WHITE);
-          playedAnim = true;
-        }
-      }
+    // Mode 4: Image / GIF (frame read from flash only when it is time to change)
+    if (!anim.ok && millis() - anim.lastTry > 1000) {
+      anim.lastTry = millis();
+      animOpen();
     }
-    if (animFile) animFile.close();
-
-    if (!playedAnim) {
-      File imgFile = LittleFS.open("/logo.raw", "r");
-      if (imgFile) {
-        uint8_t bitmapBuf[1024];
-        imgFile.read(bitmapBuf, 1024);
-        imgFile.close();
-        display.drawBitmap(0, 0, bitmapBuf, 128, 64, SSD1306_WHITE);
-      } else {
-        display.setTextSize(1);
-        display.setCursor(15, 25);
-        display.print("No Image Found!");
-      }
+    if (anim.ok) {
+      animStep();
+      display.drawBitmap(0, 0, anim.buf, 128, 64, SSD1306_WHITE);
+    } else {
+      display.setTextSize(1);
+      display.setCursor(15, 25);
+      display.print("No Image Found!");
     }
 
   } else if (activeMode == 5) {
@@ -246,7 +268,7 @@ void loop() {
     int yPos = 16;
     int startIndex = 0;
     if (todoList.size() > 4) {
-      startIndex = (millis() / 2000) % (todoList.size() - 3); 
+      startIndex = (millis() / 2000) % (todoList.size() - 3);
     }
 
     for (size_t i = startIndex; i < todoList.size() && i < startIndex + 4; i++) {
@@ -289,7 +311,7 @@ void loop() {
 
     } else if (currentAnimation == "Moon") {
       display.fillCircle(88, 28, 16, SSD1306_WHITE);
-      display.fillCircle(96, 23, 14, SSD1306_BLACK); 
+      display.fillCircle(96, 23, 14, SSD1306_BLACK);
       display.drawPixel(82, 22, SSD1306_BLACK);
       display.drawPixel(85, 33, SSD1306_BLACK);
 
@@ -326,12 +348,12 @@ void loop() {
       display.fillRect(dcx2 + 25, 50, 14, 6, SSD1306_WHITE);
 
     } else if (currentAnimation == "LofiGarden") {
-      display.drawLine(0, 55, 128, 55, SSD1306_WHITE); 
+      display.drawLine(0, 55, 128, 55, SSD1306_WHITE);
       display.fillCircle(30, 60, 16, SSD1306_BLACK);
       display.drawCircle(30, 60, 16, SSD1306_WHITE);
 
-      display.fillRect(14, 42, 3, 13, SSD1306_WHITE); 
-      display.fillCircle(15, 37, 7, SSD1306_WHITE);  
+      display.fillRect(14, 42, 3, 13, SSD1306_WHITE);
+      display.fillCircle(15, 37, 7, SSD1306_WHITE);
 
       display.fillRect(105, 45, 2, 10, SSD1306_WHITE);
       display.fillCircle(106, 41, 5, SSD1306_WHITE);
@@ -347,7 +369,7 @@ void loop() {
   }
 
   display.display();
-  delay(40);
+  delay(activeMode == 4 ? 2 : 40);
 }
 
 void handleStatusJSON() {
@@ -435,7 +457,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 
 <div class='card'><h3>OLED Image / GIF Uploader</h3>
   <input type='file' id='upload' accept='image/*,.gif' onchange='loadImage(event)'>
-  <div class='hint'>Static images & animated GIFs. GIFs: decoded in-browser, converted to black/white, uploaded frame-by-frame (max 100 frames).</div>
+  <div class='hint'>Static images & animated GIFs. GIFs are decoded in-browser, converted to black/white with frame-to-frame stabilisation, and uploaded as compact binary.</div>
 
   <div id='gifControls'>
     <button onclick='stepFrame(-1)'>&#8249; Prev</button>
@@ -443,6 +465,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     / <span id='fTotal'>1</span>
     <button onclick='stepFrame(1)'>Next &#8250;</button><br>
     <label class='opt'><input type='checkbox' id='playPrev' onchange='updatePlay()'> Play preview</label>
+    <label class='opt'><input type='checkbox' id='fixDelay'> Override GIF timing</label>
     <label class='opt'>Frame delay (ms) <input type='number' id='fDelay' class='num2' value='100' min='20' max='5000' style='width:64px'></label>
     <div class='hint' id='gifNote'></div>
   </div>
@@ -486,7 +509,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
   <label class='opt'><input type='checkbox' id='invertOn' onchange='scheduleRender()'> Invert</label><br>
   <button onclick='resetAdjust()'>Reset Adjustments</button>
   <button onclick='uploadBitmap()' style='background:green;'>Push to OLED</button>
-  <button onclick="fetch('/del_anim').then(()=>alert('GIF deleted (static image stays)'))" style='background:red;'>Delete GIF</button>
+  <button onclick="fetch('/del_anim').then(()=>alert('Image/GIF deleted'))" style='background:red;'>Delete Image/GIF</button>
   <div id='upProg'><progress id='upBar' value='0' max='1'></progress><div class='hint' id='upTxt'></div></div>
 </div>
 
@@ -558,7 +581,12 @@ var dragMode = null, dragStart = null, dsx = 0, dsy = 0;
 var MIN = 16, HIT = 12;
 var baseLin = null, baseChroma = null, baseSrc = null, baseDirty = true, rafPending = false;
 var gifFrames = [], curFrame = 0, playTimer = null, updatingCropNums = false;
+var forcedLv = null, lvLog = null;       // GIF-wide locked auto-levels
 var MAX_FRAMES = 100;
+// Limit frame count to what the board's flash can hold
+fetch('/fs_info').then(function(r) { return r.json(); }).then(function(j) {
+  MAX_FRAMES = Math.max(1, Math.min(400, Math.floor((j.free - 8192) / 1026)));
+}).catch(function() {});
 
 function $(id) { return document.getElementById(id); }
 function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
@@ -640,51 +668,26 @@ function setupCropperUI() {
 }
 
 // ---------------- GIF DECODER (pure JS, no dependencies) ----------------
+// Fast table-based LZW (typed arrays, no per-code allocation). Returns a Uint8Array.
 function lzwDecode(minCodeSize, data, expectedLen) {
-  var clearCode = 1 << minCodeSize;
-  var eoiCode = clearCode + 1;
-  var codeSize = minCodeSize + 1;
-  var dict = new Array(4096);
-  var nextCode = eoiCode + 1;
-  var totalBits = data.length * 8;
-  var bitPos = 0, prev = null;
-  var out = [];
-
-  function resetDict() {
-    for (var i = 0; i < 4096; i++) dict[i] = null;
-    for (var i = 0; i < clearCode; i++) dict[i] = [i];
-    dict[clearCode] = [];
-    codeSize = minCodeSize + 1;
-    nextCode = eoiCode + 1;
-  }
-  resetDict();
-
-  function readCode() {
-    if (bitPos + codeSize > totalBits) return -1;
-    var code = 0;
-    for (var i = 0; i < codeSize; i++) {
-      var bi = bitPos + i;
-      code |= ((data[bi >> 3] >> (bi & 7)) & 1) << i;
-    }
-    bitPos += codeSize;
-    return code;
-  }
-
-  while (out.length < expectedLen) {
-    var code = readCode();
-    if (code === -1 || code === eoiCode) break;
-    if (code === clearCode) { resetDict(); prev = null; continue; }
-    var entry;
-    if (code < nextCode && dict[code]) entry = dict[code];
-    else if (code === nextCode && prev) entry = prev.concat(prev[0]);
-    else break;
-    for (var i = 0; i < entry.length; i++) out.push(entry[i]);
-    if (prev) {
-      dict[nextCode] = prev.concat(entry[0]);
-      nextCode++;
-      if (nextCode === (1 << codeSize) && codeSize < 12) codeSize++;
-    }
-    prev = entry;
+  var clear = 1 << minCodeSize, eoi = clear + 1, size = minCodeSize + 1, next = eoi + 1;
+  var prefix = new Int16Array(4096), suffix = new Uint8Array(4096), stack = new Uint8Array(4097);
+  var out = new Uint8Array(expectedLen), n = 0, prev = -1, first = 0, bits = 0, acc = 0, pos = 0;
+  for (var i = 0; i < clear; i++) { prefix[i] = -1; suffix[i] = i; }
+  while (n < expectedLen) {
+    while (bits < size && pos < data.length) { acc |= data[pos++] << bits; bits += 8; }
+    if (bits < size) break;
+    var code = acc & ((1 << size) - 1); acc >>= size; bits -= size;
+    if (code === clear) { size = minCodeSize + 1; next = eoi + 1; prev = -1; continue; }
+    if (code === eoi) break;
+    if (prev === -1) { out[n++] = suffix[code]; prev = code; first = suffix[code]; continue; }
+    var cur = code, sp = 0;
+    if (code >= next) { stack[sp++] = first; cur = prev; }
+    while (cur >= clear) { stack[sp++] = suffix[cur]; cur = prefix[cur]; }
+    first = suffix[cur]; stack[sp++] = first;
+    while (sp > 0 && n < expectedLen) out[n++] = stack[--sp];
+    if (next < 4096) { prefix[next] = prev; suffix[next] = first; next++; if (next === (1 << size) && size < 12) size++; }
+    prev = code;
   }
   return out;
 }
@@ -789,27 +792,28 @@ function loadGif(u8) {
   var fx = full.getContext('2d');
   fx.fillStyle = '#fff'; fx.fillRect(0, 0, gif.w, gif.h);
 
+  // Keep the whole animation: if it has more frames than fit, sample evenly and merge delays
+  var total = gif.frames.length, keep = Math.min(total, MAX_FRAMES), accDelay = 0;
   gifFrames = [];
   var prevDisposal = 0, prev = null;
-  for (var fi = 0; fi < gif.frames.length; fi++) {
+  for (var fi = 0; fi < total; fi++) {
     var f = gif.frames[fi];
-    if (prevDisposal === 2 && prev) {           // restore-to-background
-      fx.fillStyle = '#fff';
-      fx.fillRect(prev.x, prev.y, prev.w, prev.h);
-    }
+    if (prevDisposal === 2 && prev) { fx.fillStyle = '#fff'; fx.fillRect(prev.x, prev.y, prev.w, prev.h); }
     fx.drawImage(f.canvas, f.x, f.y);
-    gifFrames.push({ work: toWork(full, 512, 256), delay: f.delay });
-    prevDisposal = f.disposal; prev = f;
-    if (gifFrames.length >= MAX_FRAMES) {
-      $('gifNote').innerText = 'Note: GIF truncated to first ' + MAX_FRAMES + ' frames.';
-      break;
+    accDelay += f.delay;
+    if (Math.floor((fi + 1) * keep / total) > Math.floor(fi * keep / total)) {
+      gifFrames.push({ work: toWork(full, 512, 256), delay: accDelay });
+      accDelay = 0;
     }
+    prevDisposal = f.disposal; prev = f;
   }
+  $('gifNote').innerText = total > keep
+    ? ('Sampled ' + keep + ' of ' + total + ' frames (timing preserved).')
+    : (total + ' frames decoded.');
 
   curFrame = 0;
   srcImg = gifFrames[0].work;
-  $('fDelay').value = gifFrames[0].delay;
-  $('gifNote').innerText = $('gifNote').innerText || (gifFrames.length + ' frames decoded.');
+  $('fDelay').value = clamp(gifFrames[0].delay, 20, 5000);
   setupCropperUI();
   syncFrameUI();
   updatePlay();
@@ -1133,7 +1137,8 @@ function makeBayer(n) {
 var BAYER = makeBayer(8);
 
 // Full black/white conversion pipeline. Returns 1024 bytes (1 bit per pixel, set = lit).
-function computeBits(srcCanvas) {
+// `prev` (optional) is the previous frame's result, used to suppress flicker in GIFs.
+function computeBits(srcCanvas, prev) {
   if (baseSrc !== srcCanvas || baseDirty) { computeBase(srcCanvas); baseSrc = srcCanvas; baseDirty = false; }
 
   var W = 128, H = 64, N = W * H;
@@ -1147,17 +1152,22 @@ function computeBits(srcCanvas) {
     g[i] = linToSrgb255(0.5 + (baseLin[i] - 0.5) * boost);
   }
 
-  // Auto levels: stretch 0.5%..99.5% percentiles to full range
+  // Auto levels: stretch 0.5%..99.5% percentiles to full range.
+  // For GIFs a single averaged range is locked across all frames (no brightness pumping).
   if ($('autoLv').checked) {
-    var hist = new Uint32Array(256);
-    for (let i = 0; i < N; i++) hist[Math.min(255, Math.round(g[i]))]++;
-    var lo = 0, hi = 255, acc = 0;
-    var cut = Math.max(1, Math.floor(N * 0.005));
-    for (lo = 0; lo < 255; lo++) { acc += hist[lo]; if (acc >= cut) break; }
-    acc = 0;
-    for (hi = 255; hi > 0; hi--) { acc += hist[hi]; if (acc >= cut) break; }
-    if (hi - lo > 8) {
-      for (let i = 0; i < N; i++) g[i] = clamp((g[i] - lo) * 255 / (hi - lo), 0, 255);
+    var L = forcedLv;
+    if (!L) {
+      var hist = new Uint32Array(256);
+      for (let i = 0; i < N; i++) hist[Math.min(255, Math.round(g[i]))]++;
+      var lo = 0, hi = 255, acc = 0, cut = Math.max(1, Math.floor(N * 0.005));
+      for (lo = 0; lo < 255; lo++) { acc += hist[lo]; if (acc >= cut) break; }
+      acc = 0;
+      for (hi = 255; hi > 0; hi--) { acc += hist[hi]; if (acc >= cut) break; }
+      L = [lo, hi];
+    }
+    if (lvLog) lvLog.push(L);
+    if (L[1] - L[0] > 8) {
+      for (let i = 0; i < N; i++) g[i] = clamp((g[i] - L[0]) * 255 / (L[1] - L[0]), 0, 255);
     }
   }
 
@@ -1203,6 +1213,8 @@ function computeBits(srcCanvas) {
 
   if ($('invertOn').checked) for (let i = 0; i < N; i++) g[i] = 255 - g[i];
 
+  var pre = Float32Array.from(g);   // tone-mapped image before dithering (for temporal stabilisation)
+
   // Quantize to 1-bit (1 = lit pixel)
   var algo = $('algo').value, out = new Uint8Array(1024);
   if (algo === 'thr') {
@@ -1237,6 +1249,17 @@ function computeBits(srcCanvas) {
       }
     }
   }
+
+  // Temporal stabilisation: pixels whose brightness barely changed keep their previous dot
+  if (prev && prev.pre) {
+    for (let i = 0; i < N; i++) {
+      if (Math.abs(pre[i] - prev.pre[i]) < 14) {
+        let bi = (i >> 7) * 16 + ((i & 127) >> 3), m = 0x80 >> (i & 7);
+        if (prev[bi] & m) out[bi] |= m; else out[bi] &= ~m;
+      }
+    }
+  }
+  out.pre = pre;
   return out;
 }
 
@@ -1261,7 +1284,7 @@ function renderPreview() {
 }
 
 function resetAdjust() {
-  [['bri', 0], ['con', 0], ['gam', 1], ['sat', 0], ['shp', 0.5], ['bp', 0], ['wp', 255], ['thr', 128]].forEach(function(p) {
+  [['bri', 0], ['con', 0], ['gam', 1], ['sat', 0], ['shp', 1.2], ['bp', 0], ['wp', 255], ['thr', 128]].forEach(function(p) {
     var e = $(p[0]);
     e.value = p[1];
     var row = e.parentElement;
@@ -1286,60 +1309,67 @@ function hideProgress() {
   $('upBar').value = 0;
 }
 
+// Binary multipart upload with real progress
+function sendBin(buf, okMsg) {
+  var fd = new FormData();
+  fd.append('f', new Blob([buf]), 'anim.bin');
+  var x = new XMLHttpRequest();
+  x.open('POST', '/upload_anim');
+  x.upload.onprogress = function(e) {
+    if (e.lengthComputable) showProgress(e.loaded / e.total, 'Uploading ' + Math.round(100 * e.loaded / e.total) + '%');
+  };
+  x.onload  = function() { hideProgress(); alert(x.status == 200 ? okMsg : 'Upload failed: ' + x.responseText); };
+  x.onerror = function() { hideProgress(); alert('Network error!'); };
+  showProgress(0, 'Uploading...');
+  x.send(fd);
+}
+
 function uploadBitmap() {
   if (!srcImg) { alert('Choose an image first!'); return; }
   if (gifFrames.length) { uploadGif(); return; }
-
-  var bits = computeBits(srcImg);
-  let hexStr = "";
-  for (let i = 0; i < bits.length; i++) {
-    hexStr += bits[i].toString(16).padStart(2, '0');
-  }
-
-  fetch('/upload_hex', {
-    method: 'POST',
-    headers: { 'Content-Type': 'text/plain' },
-    body: hexStr
-  })
-  .then(res => alert(res.ok ? 'Image synced to OLED!' : 'Upload failed!'))
-  .catch(err => alert('Network error!'));
+  var buf = new Uint8Array(4 + 1026);
+  buf[0] = 1;                                   // 1 frame
+  buf[4] = 1000 & 255; buf[5] = 1000 >> 8;      // delay (ignored for 1 frame)
+  buf.set(computeBits(srcImg), 6);
+  sendBin(buf, 'Image synced to OLED!');
 }
 
 async function uploadGif() {
-  var delay = clamp(parseInt($('fDelay').value) || 100, 20, 5000);
   var n = gifFrames.length;
-  var total = new Uint8Array(4 + n * 1024);
-  total[0] = delay & 255; total[1] = (delay >> 8) & 255;
-  total[2] = n & 255;     total[3] = (n >> 8) & 255;
+  var fixed = $('fixDelay').checked, fdl = clamp(parseInt($('fDelay').value) || 100, 20, 5000);
 
-  showProgress(0.02, 'Rendering 1/' + n + ' frames...');
+  // Pass 1: measure auto-levels per frame, then lock one average for ALL frames
+  forcedLv = null; lvLog = [];
   for (var i = 0; i < n; i++) {
-    total.set(computeBits(gifFrames[i].work), 4 + i * 1024);
-    showProgress(0.02 + 0.48 * (i + 1) / n, 'Rendering ' + (i + 1) + '/' + n + ' frames...');
-    await new Promise(function(r) { setTimeout(r, 0); });  // keep UI alive
+    computeBits(gifFrames[i].work);
+    showProgress(0.4 * (i + 1) / n, 'Analysing ' + (i + 1) + '/' + n);
+    await new Promise(function(r) { setTimeout(r, 0); });
   }
+  if (lvLog.length) {
+    var lo = 0, hi = 0;
+    lvLog.forEach(function(l) { lo += l[0]; hi += l[1]; });
+    forcedLv = [lo / lvLog.length, hi / lvLog.length];
+  }
+  lvLog = null;
 
-  var CHUNK = 8192, off = 0, first = true;
-  try {
-    while (off < total.length) {
-      var part = total.subarray(off, Math.min(off + CHUNK, total.length));
-      var hex = '';
-      for (var j = 0; j < part.length; j++) hex += part[j].toString(16).padStart(2, '0');
-      var res = await fetch(first ? '/upload_anim' : '/upload_anim?append=1', {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain' },
-        body: hex
-      });
-      if (!res.ok) throw new Error('chunk upload failed');
-      off += CHUNK; first = false;
-      showProgress(0.5 + 0.5 * off / total.length, 'Uploading ' + Math.round(100 * off / total.length) + '%...');
-    }
-    showProgress(1, 'Done!');
-    alert('GIF synced to OLED! (' + n + ' frames @ ' + delay + 'ms)');
-  } catch (e) {
-    alert('Upload failed: ' + e.message);
+  // Pass 2: render with temporal stabilisation
+  var buf = new Uint8Array(4 + n * 1026);
+  buf[0] = n & 255; buf[1] = n >> 8;
+  var prev = null;
+  for (var i = 0; i < n; i++) {
+    var bits = computeBits(gifFrames[i].work, prev);
+    prev = bits;
+    var d = fixed ? fdl : clamp(gifFrames[i].delay, 20, 65535);
+    var o = 4 + i * 1026;
+    buf[o] = d & 255; buf[o + 1] = d >> 8;
+    buf.set(bits, o + 2);
+    showProgress(0.4 + 0.3 * (i + 1) / n, 'Rendering ' + (i + 1) + '/' + n);
+    await new Promise(function(r) { setTimeout(r, 0); });
   }
-  hideProgress();
+  forcedLv = null;
+  baseDirty = true;
+  scheduleRender();
+  sendBin(buf, 'GIF synced! (' + n + ' frames)');
 }
 
 bindPairs();
@@ -1367,52 +1397,60 @@ void handleSetMarquee() {
     marqueeText = server.arg("text") + " --- ";
     marqueeX = 128;
   }
-  activeMode = 3; 
+  activeMode = 3;
   server.sendHeader("Location", "/"); server.send(303);
 }
 
-void handleHexUpload() {
-  if (server.hasArg("plain")) {
-    String hexPayload = server.arg("plain");
-    if (hexPayload.length() >= 2048) { // 1024 bytes * 2 hex chars
-      LittleFS.remove("/logo.raw");
-      File f = LittleFS.open("/logo.raw", "w");
-      if (f) {
-        for (int i = 0; i < 2048; i += 2) {
-          char buf[3] = { hexPayload[i], hexPayload[i + 1], 0 };
-          uint8_t b = (uint8_t)strtol(buf, NULL, 16);
-          f.write(b);
-        }
-        f.close();
-        LittleFS.remove("/logo.anim"); // static image replaces GIF
-        activeMode = 4;
-        server.send(200, "text/plain", "OK");
-        return;
-      }
-    }
+// ---------------- STREAMING IMAGE / GIF UPLOAD ----------------
+File upFile;
+
+void handleAnimUploadData() {
+  HTTPUpload& up = server.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    animClose();
+    LittleFS.remove("/logo.anim");   // free the space first so bigger GIFs fit
+    LittleFS.remove("/up.tmp");
+    upFile = LittleFS.open("/up.tmp", "w");
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (upFile) upFile.write(up.buf, up.currentSize);
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (upFile) upFile.close();
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    if (upFile) upFile.close();
+    LittleFS.remove("/up.tmp");
   }
-  server.send(400, "text/plain", "Bad Request");
 }
 
-// Chunked animated-frame upload.
-// File format "/logo.anim": [delayMs u16 LE][frameCount u16 LE][frameCount x 1024 bytes]
-// First request creates the file, subsequent requests (?append=1) append.
-void handleAnimUpload() {
-  if (!server.hasArg("plain")) { server.send(400, "text/plain", "no body"); return; }
-  String hexPayload = server.arg("plain");
-  if (hexPayload.length() == 0 || (hexPayload.length() % 2) != 0) {
-    server.send(400, "text/plain", "bad hex");
-    return;
+void handleAnimUploadDone() {
+  File f = LittleFS.open("/up.tmp", "r");
+  bool ok = false;
+  if (f && f.size() >= 4) {
+    uint8_t h[4];
+    f.read(h, 4);
+    uint16_t n = h[0] | (h[1] << 8);
+    ok = n > 0 && f.size() == 4 + (size_t)n * FRAME_REC;   // detects truncated / disk-full uploads
   }
-  File f = LittleFS.open("/logo.anim", server.hasArg("append") ? "a" : "w");
-  if (!f) { server.send(500, "text/plain", "fs fail"); return; }
-  for (unsigned int i = 0; i + 1 < hexPayload.length(); i += 2) {
-    char buf[3] = { hexPayload[i], hexPayload[i + 1], 0 };
-    f.write((uint8_t)strtol(buf, NULL, 16));
+  if (f) f.close();
+  if (ok) {
+    LittleFS.remove("/logo.anim");
+    LittleFS.rename("/up.tmp", "/logo.anim");
+    activeMode = 4;
+    anim.lastTry = 0;
+    server.send(200, "text/plain", "OK");
+  } else {
+    LittleFS.remove("/up.tmp");
+    server.send(400, "text/plain", "Incomplete file (not enough space?)");
   }
-  f.close();
-  activeMode = 4;
-  server.send(200, "text/plain", "OK");
+}
+
+// Free flash (counting the current animation, which is replaced on upload)
+void handleFsInfo() {
+  FSInfo i;
+  LittleFS.info(i);
+  size_t freeB = i.totalBytes - i.usedBytes;
+  File a = LittleFS.open("/logo.anim", "r");
+  if (a) { freeB += a.size(); a.close(); }
+  server.send(200, "application/json", "{\"free\":" + String((unsigned long)freeB) + "}");
 }
 
 void handleAddTodo() {
@@ -1425,7 +1463,7 @@ void handleAddTodo() {
 void handleDeleteTodo() {
   if (server.hasArg("id")) {
     int id = server.arg("id").toInt();
-    if (id >= 0 && id < todoList.size()) {
+    if (id >= 0 && id < (int)todoList.size()) {
       todoList.erase(todoList.begin() + id);
     }
   }
@@ -1439,6 +1477,6 @@ void handleClearTodo() {
 
 void handleAnim() {
   if (server.hasArg("style")) currentAnimation = server.arg("style");
-  activeMode = 6; 
+  activeMode = 6;
   server.sendHeader("Location", "/"); server.send(303);
 }
