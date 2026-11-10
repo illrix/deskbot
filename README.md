@@ -55,8 +55,8 @@ Install the following libraries via the Arduino IDE Library Manager (`Sketch` ->
 
 ### 3. Clone the Repository
 ```bash
-git clone https://github.com/illrix/esp-smart-clock.git
-cd esp-smart-clock
+git clone https://github.com/illrix/deskbot.git
+cd deskbot
 ```
 
 ### 4. Configuration
@@ -79,6 +79,6 @@ cd esp-smart-clock
 ## Usage
 
 * **Power On:** Connect the board to a USB power source. It will automatically connect to your configured Wi-Fi network and sync the time.
-* **Web Dashboard:** use serial monitor on arduino to get the ip which will be used to connect make sure your device and esp is on same wifi network , use web dashboard to control modes (e.g., clock, stopwatch, pomodoro ,image, animations).
+* **Web Dashboard:** use serial monitor on arduino to get the ip which will be used to connect make sure your device and esp is on same wifi network , use web dashboard to control modes (e.g., clock, stopwatch, pomodoro ,image, gif, animations).
 
 ---
