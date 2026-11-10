@@ -1,4 +1,4 @@
-# ESP Smart Clock (`esp-smart-clock`)
+# ESP Smart Clock aka deskbot
 
 A lightweight, feature-rich smart desk clock and interactive companion built on the **ESP8266** (or ESP32), featuring an **SSD1306 OLED display**, **web dashboard**, and smooth animations. Designed for low power, high responsiveness, and a clean minimalist aesthetic right on your desk.
 
