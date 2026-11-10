@@ -3,6 +3,8 @@
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
+#include <Fonts/FreeSans9pt7b.h>
+#include <math.h>
 #include <time.h>
 #include <vector>
 #include <FS.h>
@@ -42,9 +44,176 @@ unsigned long pomoEndMillis = 0;
 String marqueeText = "Welcome to ESP8266 IoT Hub! --- ";
 int marqueeX = 128;
 
-// Multi-Task To-Do List & Animation Selection
-std::vector<String> todoList = {"Check build", "Fix wiring"};
 String currentAnimation = "Stars";
+
+// ---------------- TO-DO LIST (saved to flash) ----------------
+struct Todo { String text; bool done; };
+std::vector<Todo> todoList;
+#define MAX_TODOS 30
+
+void saveTodos() {
+  File f = LittleFS.open("/todos.txt", "w");
+  if (!f) return;
+  for (size_t i = 0; i < todoList.size(); i++) {
+    f.print(todoList[i].done ? '1' : '0');
+    f.print('|');
+    f.println(todoList[i].text);
+  }
+  f.close();
+}
+
+void loadTodos() {
+  File f = LittleFS.open("/todos.txt", "r");
+  if (!f) {   // first boot: seed two example tasks
+    todoList.push_back({"Check build", false});
+    todoList.push_back({"Fix wiring", false});
+    return;
+  }
+  while (f.available() && todoList.size() < MAX_TODOS) {
+    String line = f.readStringUntil('\n');
+    line.trim();
+    if (line.length() < 2 || line[1] != '|') continue;
+    todoList.push_back({line.substring(2), line[0] == '1'});
+  }
+  f.close();
+}
+
+// ---------------- WATCH FACES ----------------
+const char* DAY_FULL[] = {"SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"};
+const char* DAY_ABBR[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
+const char* MON_ABBR[] = {"JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
+#define NUM_FACES 5   // 0 Classic, 1 Big Time, 2 Analog, 3 Binary, 4 Calendar
+int watchFace = 0;
+
+void saveFace() {
+  File f = LittleFS.open("/face.txt", "w");
+  if (f) { f.print(watchFace); f.close(); }
+}
+
+void loadFace() {
+  File f = LittleFS.open("/face.txt", "r");
+  if (!f) return;
+  int v = f.parseInt();
+  if (v >= 0 && v < NUM_FACES) watchFace = v;
+  f.close();
+}
+
+// Centre text inside [areaX, areaX+areaW]. y = top for the default font, baseline for custom fonts.
+void printCentered(const String &s, int y, int areaX = 0, int areaW = 128) {
+  int16_t x1, y1;
+  uint16_t w, h;
+  display.getTextBounds(s, 0, y, &x1, &y1, &w, &h);
+  display.setCursor(areaX + (areaW - (int)w) / 2 - x1, y);
+  display.print(s);
+}
+
+void drawWatchFace() {
+  time_t now = time(nullptr);
+  display.setFont(NULL);
+  if (now < 100000) {   // NTP not synced yet
+    display.setTextSize(1);
+    printCentered("Syncing time...", 28);
+    return;
+  }
+  struct tm t = *localtime(&now);
+  int H = t.tm_hour, M = t.tm_min, S = t.tm_sec;
+  char timeStr[9], dateStr[12], buf[8];
+  sprintf(timeStr, "%02d:%02d:%02d", H, M, S);
+  sprintf(dateStr, "%02d/%02d/%04d", t.tm_mday, t.tm_mon + 1, t.tm_year + 1900);
+
+  switch (watchFace) {
+    default:
+    case 0: {   // Classic: day name, seconds clock, larger date
+      display.setTextSize(1);
+      printCentered(DAY_FULL[t.tm_wday], 2);
+      display.setTextSize(2);
+      printCentered(timeStr, 16);
+      display.setFont(&FreeSans9pt7b);   // date is a bit bigger than the small font
+      display.setTextSize(1);
+      printCentered(dateStr, 55);
+      display.setFont(NULL);
+      break;
+    }
+    case 1: {   // Big Time: huge HH:MM, blinking colon, seconds bar
+      sprintf(buf, "%02d%c%02d", H, (S % 2 == 0) ? ':' : ' ', M);
+      display.setTextSize(4);
+      printCentered(buf, 4);
+      display.drawRect(4, 42, 120, 5, SSD1306_WHITE);
+      display.fillRect(4, 42, (S * 120) / 59, 5, SSD1306_WHITE);
+      display.setTextSize(1);
+      printCentered(String(DAY_ABBR[t.tm_wday]) + "  " + dateStr, 53);
+      break;
+    }
+    case 2: {   // Analog dial with day + date panel
+      const int cx = 32, cy = 32;
+      const float RAD = 0.0174533f;
+      auto hand = [&](float a, int len, int ox, int oy) {
+        display.drawLine(cx + ox, cy + oy,
+                         cx + ox + (int)lround(sin(a) * len),
+                         cy + oy - (int)lround(cos(a) * len), SSD1306_WHITE);
+      };
+      display.drawCircle(cx, cy, 31, SSD1306_WHITE);
+      for (int i = 0; i < 12; i++) {
+        float a = i * 30 * RAD;
+        int r1 = (i % 3 == 0) ? 24 : 27;
+        display.drawLine(cx + (int)lround(sin(a) * r1), cy - (int)lround(cos(a) * r1),
+                         cx + (int)lround(sin(a) * 30), cy - (int)lround(cos(a) * 30), SSD1306_WHITE);
+      }
+      float aS = S * 6 * RAD;
+      float aM = (M * 6 + S * 0.1f) * RAD;
+      float aH = ((H % 12) * 30 + M * 0.5f) * RAD;
+      hand(aH, 15, 0, 0); hand(aH, 15, 1, 0); hand(aH, 15, 0, 1);   // hour: short + thick
+      hand(aM, 23, 0, 0); hand(aM, 23, 1, 0);                        // minute: long + medium
+      hand(aS, 27, 0, 0);                                            // second: long + thin
+      display.fillCircle(cx, cy, 2, SSD1306_WHITE);
+
+      display.setTextSize(2);
+      printCentered(DAY_ABBR[t.tm_wday], 6, 66, 62);
+      sprintf(buf, "%02d", t.tm_mday);
+      display.setTextSize(3);
+      printCentered(buf, 26, 66, 62);
+      sprintf(buf, "%04d", t.tm_year + 1900);
+      display.setTextSize(1);
+      printCentered(String(MON_ABBR[t.tm_mon]) + " " + buf, 54, 66, 62);
+      break;
+    }
+    case 3: {   // Binary (BCD) clock
+      int digits[6] = {H / 10, H % 10, M / 10, M % 10, S / 10, S % 10};
+      int maxBits[6] = {2, 4, 3, 4, 3, 4};
+      int colX[6] = {10, 26, 52, 68, 94, 110};
+      for (int c = 0; c < 6; c++) {
+        for (int r = 0; r < 4; r++) {
+          int bit = 3 - r;
+          if (bit >= maxBits[c]) continue;
+          int y = 7 + r * 13;
+          if ((digits[c] >> bit) & 1) display.fillCircle(colX[c], y, 5, SSD1306_WHITE);
+          else display.drawCircle(colX[c], y, 5, SSD1306_WHITE);
+        }
+      }
+      display.setTextSize(1);
+      printCentered(timeStr, 56);
+      break;
+    }
+    case 4: {   // Calendar: giant date number + day / month / time
+      sprintf(buf, "%02d", t.tm_mday);
+      display.setTextSize(5);
+      display.setCursor(4, 6);
+      display.print(buf);
+      display.setTextSize(1);
+      display.setCursor(6, 54);
+      display.print(t.tm_year + 1900);
+      display.setTextSize(2);
+      display.setCursor(66, 6);
+      display.print(DAY_ABBR[t.tm_wday]);
+      display.setCursor(66, 26);
+      display.print(MON_ABBR[t.tm_mon]);
+      sprintf(buf, "%02d:%02d", H, M);
+      display.setCursor(66, 46);
+      display.print(buf);
+      break;
+    }
+  }
+}
 
 // ---------------- IMAGE / GIF PLAYER ----------------
 // File "/logo.anim": [u16 frameCount][u16 reserved] then frameCount x ([u16 delayMs][1024 bytes bitmap])
@@ -98,9 +267,14 @@ void handleSetMarquee();
 void handleAnimUploadData();
 void handleAnimUploadDone();
 void handleFsInfo();
+void handleTodosJSON();
 void handleAddTodo();
 void handleDeleteTodo();
+void handleToggleTodo();
+void handleEditTodo();
+void handleMoveTodo();
 void handleClearTodo();
+void handleClearDone();
 void handleAnim();
 
 void setup() {
@@ -109,6 +283,8 @@ void setup() {
   if (!LittleFS.begin()) {
     Serial.println("LittleFS Mount Failed!");
   }
+  loadTodos();
+  loadFace();
 
   if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
     Serial.println(F("OLED init failed"));
@@ -164,9 +340,22 @@ void setup() {
   server.on("/fs_info", handleFsInfo);
   server.on("/del_anim", []() { animClose(); LittleFS.remove("/logo.anim"); server.send(204); });
 
+  server.on("/todos", handleTodosJSON);
   server.on("/add_todo", handleAddTodo);
   server.on("/del_todo", handleDeleteTodo);
+  server.on("/toggle_todo", handleToggleTodo);
+  server.on("/edit_todo", handleEditTodo);
+  server.on("/move_todo", handleMoveTodo);
   server.on("/clear_todo", handleClearTodo);
+  server.on("/clear_done", handleClearDone);
+  server.on("/set_face", []() {
+    if (server.hasArg("f")) {
+      int f = server.arg("f").toInt();
+      if (f >= 0 && f < NUM_FACES) { watchFace = f; saveFace(); }
+    }
+    activeMode = 0;
+    server.send(204);
+  });
   server.on("/anim", handleAnim);
 
   server.begin();
@@ -178,20 +367,7 @@ void loop() {
   display.clearDisplay();
 
   if (activeMode == 0) {
-    time_t now = time(nullptr);
-    struct tm* timeinfo = localtime(&now);
-
-    char timeStr[9];
-    sprintf(timeStr, "%02d:%02d:%02d", timeinfo->tm_hour, timeinfo->tm_min, timeinfo->tm_sec);
-    display.setTextSize(2);
-    display.setCursor(12, 16);
-    display.print(timeStr);
-
-    char dateStr[12];
-    sprintf(dateStr, "%02d/%02d/%04d", timeinfo->tm_mday, timeinfo->tm_mon + 1, timeinfo->tm_year + 1900);
-    display.setTextSize(1);
-    display.setCursor(28, 42);
-    display.print(dateStr);
+    drawWatchFace();
 
   } else if (activeMode == 1) {
     if (swRunning) {
@@ -273,9 +449,12 @@ void loop() {
 
     for (size_t i = startIndex; i < todoList.size() && i < startIndex + 4; i++) {
       display.setCursor(2, yPos);
-      String item = todoList[i];
-      if (item.length() > 18) item = item.substring(0, 15) + "...";
-      display.print(i + 1); display.print(". "); display.print(item);
+      String item = todoList[i].text;
+      for (size_t k = 0; k < item.length(); k++) if ((uint8_t)item[k] > 126) item.setCharAt(k, '?');
+      if (item.length() > 16) item = item.substring(0, 13) + "...";
+      String line = String(i + 1) + ". " + item;
+      display.print(line);
+      if (todoList[i].done) display.drawFastHLine(2, yPos + 3, line.length() * 6, SSD1306_WHITE);
       yPos += 12;
     }
     if (todoList.empty()) {
@@ -377,7 +556,8 @@ void handleStatusJSON() {
   json += "\"mode\":" + String(activeMode) + ",";
   json += "\"sw_sec\":" + String(swElapsedSeconds) + ",";
   json += "\"sw_run\":" + String(swRunning ? 1 : 0) + ",";
-  json += "\"pomo_run\":" + String(pomoRunning ? 1 : 0);
+  json += "\"pomo_run\":" + String(pomoRunning ? 1 : 0) + ",";
+  json += "\"face\":" + String(watchFace);
   json += "}";
   server.send(200, "application/json", json);
 }
@@ -414,6 +594,8 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
   #upProg { display: none; margin-top: 8px; }
   #upBar { width: 100%; height: 14px; }
   #gifControls { display: none; margin: 6px 0; }
+  #todoIn { width: 100%; box-sizing: border-box; padding: 6px; border: 1px solid #ccc; border-radius: 4px; background: var(--card-bg); color: var(--text); font-family: inherit; resize: vertical; }
+  .mini { padding: 2px 7px !important; margin: 1px !important; font-size: 13px; }
 </style>
 </head>
 <body>
@@ -429,6 +611,11 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
   <button onclick="setMode(4)">Image</button>
   <button onclick="setMode(5)">To-Do</button>
   <button onclick="setMode(6)">Anim</button>
+</div>
+
+<div class='card'><h3>Watch Faces</h3>
+  <div id='faceBtns'></div>
+  <div class='hint'>Pick a face for Clock mode. Your choice is saved on the device.</div>
 </div>
 
 <div class='card'><h3>Stopwatch Controls</h3>
@@ -513,14 +700,13 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
   <div id='upProg'><progress id='upBar' value='0' max='1'></progress><div class='hint' id='upTxt'></div></div>
 </div>
 
-<div class='card'><h3>Responsive To-Do List</h3>
-  <form action='/add_todo' method='GET'>
-    <input type='text' name='task' placeholder='New task...'>
-    <input type='submit' value='Add'>
-  </form>
-  <div style="margin-top: 10px; text-align: left;">
-    <button onclick="fetch('/clear_todo').then(() => location.reload())" class="del-btn" style="width: 100%;">Clear All Tasks</button>
-  </div>
+<div class='card'><h3>To-Do List</h3>
+  <textarea id='todoIn' rows='2' maxlength='600' placeholder='New task(s)... one per line'></textarea>
+  <button onclick='addTodos()'>Add</button>
+  <div id='todoList' style='margin-top:10px;text-align:left'></div>
+  <div class='hint' id='todoCount'></div>
+  <button onclick='clearDone()'>Clear done</button>
+  <button class='del-btn' onclick='clearAll()'>Clear all</button>
 </div>
 
 <div class='card'><h3>OLED Animations</h3>
@@ -541,11 +727,76 @@ function setMode(m) {
   fetch('/set_mode?m=' + m);
 }
 
+// ---------------- WATCH FACES ----------------
+var FACES = ['Classic', 'Big Time', 'Analog', 'Binary', 'Calendar'];
+function buildFaces() {
+  var box = $('faceBtns');
+  FACES.forEach(function(n, i) {
+    var b = document.createElement('button');
+    b.textContent = n; b.id = 'face' + i;
+    b.onclick = function() { setFace(i); };
+    box.appendChild(b);
+  });
+}
+function highlightFace(i) {
+  FACES.forEach(function(n, k) {
+    var b = $('face' + k);
+    if (b) b.style.outline = (k === i) ? '3px solid #28a745' : 'none';
+  });
+}
+function setFace(i) { fetch('/set_face?f=' + i).then(function() { highlightFace(i); }); }
+
+// ---------------- TO-DO MANAGER ----------------
+function todoCall(url) { return fetch(url).then(loadTodos); }
+function loadTodos() {
+  fetch('/todos').then(function(r) { return r.json(); }).then(function(list) {
+    var box = $('todoList');
+    box.innerHTML = '';
+    if (!list.length) box.innerHTML = '<div class="hint">No tasks yet.</div>';
+    list.forEach(function(t, i) {
+      var row = document.createElement('div');
+      row.className = 'todo-row';
+      var cb = document.createElement('input');
+      cb.type = 'checkbox'; cb.checked = !!t.d;
+      cb.onchange = function() { todoCall('/toggle_todo?id=' + i); };
+      var sp = document.createElement('span');
+      sp.textContent = (i + 1) + '. ' + t.t;
+      sp.style.cssText = 'flex:1;margin:0 6px;word-break:break-word;' + (t.d ? 'text-decoration:line-through;opacity:.55;' : '');
+      row.appendChild(cb); row.appendChild(sp);
+      function mk(label, fn, extra) {
+        var b = document.createElement('button');
+        b.textContent = label; b.className = 'mini' + (extra ? ' ' + extra : '');
+        b.onclick = fn; row.appendChild(b);
+      }
+      mk('\u2191', function() { todoCall('/move_todo?id=' + i + '&dir=-1'); });
+      mk('\u2193', function() { todoCall('/move_todo?id=' + i + '&dir=1'); });
+      mk('\u270E', function() {
+        var n = prompt('Edit task:', t.t);
+        if (n !== null && n.trim()) todoCall('/edit_todo?id=' + i + '&task=' + encodeURIComponent(n.trim()));
+      });
+      mk('\u2715', function() { todoCall('/del_todo?id=' + i); }, 'del-btn');
+      box.appendChild(row);
+    });
+    var done = list.filter(function(t) { return t.d; }).length;
+    $('todoCount').textContent = list.length + ' task(s), ' + done + ' done (max 30)';
+  }).catch(function() {});
+}
+async function addTodos() {
+  var lines = $('todoIn').value.split('\n').map(function(s) { return s.trim(); }).filter(Boolean);
+  if (!lines.length) return;
+  for (var k = 0; k < lines.length; k++) await fetch('/add_todo?task=' + encodeURIComponent(lines[k]));
+  $('todoIn').value = '';
+  loadTodos();
+}
+function clearDone() { todoCall('/clear_done'); }
+function clearAll() { if (confirm('Delete ALL tasks?')) todoCall('/clear_todo'); }
+
 setInterval(() => {
   fetch('/status').then(res => res.json()).then(data => {
     let mins = Math.floor(data.sw_sec / 60).toString().padStart(2, '0');
     let secs = (data.sw_sec % 60).toString().padStart(2, '0');
     document.getElementById('sw-display').innerText = mins + ":" + secs;
+    if (data.face !== undefined) highlightFace(data.face);
   }).catch(err => {});
 }, 1000);
 
@@ -1373,6 +1624,8 @@ async function uploadGif() {
 }
 
 bindPairs();
+buildFaces();
+loadTodos();
 </script>
 </body>
 </html>
@@ -1453,30 +1706,113 @@ void handleFsInfo() {
   server.send(200, "application/json", "{\"free\":" + String((unsigned long)freeB) + "}");
 }
 
-void handleAddTodo() {
-  if (server.hasArg("task") && server.arg("task").length() > 0) {
-    todoList.push_back(server.arg("task"));
+// ---------------- TO-DO HANDLERS ----------------
+bool validTodoId(int id) { return id >= 0 && id < (int)todoList.size(); }
+
+String cleanTask(String t) {
+  t.replace("\r", " ");
+  t.replace("\n", " ");
+  t.trim();
+  if (t.length() > 60) t = t.substring(0, 60);
+  return t;
+}
+
+String jsonEsc(const String &s) {
+  String o;
+  o.reserve(s.length() + 8);
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '"' || c == '\\') { o += '\\'; o += c; }
+    else if ((uint8_t)c < 0x20) o += ' ';
+    else o += c;
   }
-  server.sendHeader("Location", "/"); server.send(303);
+  return o;
+}
+
+void handleTodosJSON() {
+  String j = "[";
+  for (size_t i = 0; i < todoList.size(); i++) {
+    if (i) j += ",";
+    j += "{\"t\":\"" + jsonEsc(todoList[i].text) + "\",\"d\":" + String(todoList[i].done ? 1 : 0) + "}";
+  }
+  j += "]";
+  server.send(200, "application/json", j);
+}
+
+void handleAddTodo() {
+  String t = cleanTask(server.arg("task"));
+  if (t.length() && todoList.size() < MAX_TODOS) {
+    todoList.push_back({t, false});
+    saveTodos();
+  }
+  server.send(204);
 }
 
 void handleDeleteTodo() {
   if (server.hasArg("id")) {
     int id = server.arg("id").toInt();
-    if (id >= 0 && id < (int)todoList.size()) {
+    if (validTodoId(id)) {
       todoList.erase(todoList.begin() + id);
+      saveTodos();
     }
   }
   server.send(204);
 }
 
+void handleToggleTodo() {
+  if (server.hasArg("id")) {
+    int id = server.arg("id").toInt();
+    if (validTodoId(id)) {
+      todoList[id].done = !todoList[id].done;
+      saveTodos();
+    }
+  }
+  server.send(204);
+}
+
+void handleEditTodo() {
+  if (server.hasArg("id")) {
+    int id = server.arg("id").toInt();
+    String t = cleanTask(server.arg("task"));
+    if (validTodoId(id) && t.length()) {
+      todoList[id].text = t;
+      saveTodos();
+    }
+  }
+  server.send(204);
+}
+
+void handleMoveTodo() {
+  if (server.hasArg("id")) {
+    int id = server.arg("id").toInt();
+    int j = id + (server.arg("dir").toInt() < 0 ? -1 : 1);
+    if (validTodoId(id) && validTodoId(j)) {
+      Todo tmp = todoList[id];
+      todoList[id] = todoList[j];
+      todoList[j] = tmp;
+      saveTodos();
+    }
+  }
+  server.send(204);
+}
+
+void handleClearDone() {
+  for (int i = (int)todoList.size() - 1; i >= 0; i--) {
+    if (todoList[i].done) todoList.erase(todoList.begin() + i);
+  }
+  saveTodos();
+  server.send(204);
+}
+
 void handleClearTodo() {
   todoList.clear();
-  server.sendHeader("Location", "/"); server.send(303);
+  saveTodos();
+  server.send(204);
 }
 
 void handleAnim() {
   if (server.hasArg("style")) currentAnimation = server.arg("style");
   activeMode = 6;
   server.sendHeader("Location", "/"); server.send(303);
+
 }
