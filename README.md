@@ -4,9 +4,9 @@
 
 Deskbot is an ESP8266-based smart desk clock and interactive desktop companion featuring a 128×64 OLED display, a web-based control dashboard, productivity tools, customizable clock faces, and animations.
 
-\<p align="center">
-&#x20; \<img src="work.webp" alt="Deskbot Project" width="700">
-\</p>
+<p align="center">
+<img src="work.webp" alt="Deskbot Project" width="700">
+</p>
 
 ---
 
@@ -24,7 +24,8 @@ Deskbot is an ESP8266-based smart desk clock and interactive desktop companion f
 - **Night Mode:** Schedule automatic dimming or screen-off behavior.
 - **Persistent Settings:** Save configuration and tasks using ESP8266 LittleFS.
 
---- ## Video click the image it will redirect you to youtube [![working video](http://img.youtube.com/vi/SQqmFWu8mBk/0.jpg)](https://youtube.com/shorts/SQqmFWu8mBk "deskbot") ---
+--- 
+## Video click the image it will redirect you to youtube [![working video](http://img.youtube.com/vi/SQqmFWu8mBk/0.jpg)](https://youtube.com/shorts/SQqmFWu8mBk "deskbot") <br>
 
 ## Hardware Requirements
 
