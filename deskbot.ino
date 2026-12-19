@@ -11,12 +11,8 @@
 #include <LittleFS.h>
 
 // Wi-Fi Credentials
-const char* ssid     = "ssid";
-const char* password = "password";
-
-// Time Zone Offset for IST (UTC +5:30 -> 19800 seconds)
-const long gmtOffset_sec = 19800;
-const int daylightOffset_sec = 0;
+const char* ssid     = "yourrssid";
+const char* password = "passwordddd";
 
 // OLED Setup (128x64)
 #define SCREEN_WIDTH 128
@@ -33,18 +29,262 @@ bool swRunning = false;
 unsigned long swStartMillis = 0;
 unsigned long swElapsedSeconds = 0;
 
-// Pomodoro Variables (in seconds)
-bool pomoRunning = false;
-bool isWorkPhase = true;
-unsigned long pomoTotalSecs = 25 * 60;
-unsigned long pomoBreakSecs = 5 * 60;
-unsigned long pomoEndMillis = 0;
+// ---------------- SETTINGS (saved to /settings.txt as key=value lines) ----------------
+#define NUM_FACES 5            // 0 Classic, 1 Big Time, 2 Analog, 3 Binary, 4 Calendar
+#define MAX_MSGS 10
+#define DEFAULT_MSG "Welcome to deskbot!"
 
-// Marquee Text
-String marqueeText = "Welcome to ESP8266 IoT Hub! --- ";
-int marqueeX = 128;
+int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+String cleanText(String t, int maxLen) {
+  t.replace("\r", " ");
+  t.replace("\n", " ");
+  t.trim();
+  if ((int)t.length() > maxLen) t = t.substring(0, maxLen);
+  return t;
+}
+
+struct Settings {
+  String deviceName = "Deskbot";
+  String bootText   = "Hello!";
+  // look & behaviour
+  int lastMode = 0, rememberMode = 1;
+  int face = 0, faceRotateSec = 0;            // faceRotateSec 0 = no auto-rotate
+  int brightness = 255, flip = 0, invert = 0;
+  // time
+  int tzMin = 330, dst = 0, use24h = 1, dateFmt = 0;   // tzMin = minutes from UTC (330 = IST)
+  // pomodoro
+  int pomoWork = 25, pomoShort = 5, pomoLong = 15, pomoRounds = 4, pomoAuto = 1;
+  // marquee
+  int mqSpeed = 3, mqSize = 1;
+  // night mode
+  int nightSched = 0, nightStart = 1320, nightEnd = 420;   // minutes after midnight (22:00 -> 07:00)
+  int nightAction = 0, nightBright = 5, idleMin = 0;       // action 0 = dim, 1 = screen off
+};
+Settings cfg;
 
 String currentAnimation = "Stars";
+std::vector<String> marqueeMsgs;
+int mqIdx = 0;
+float mqX = 128;
+unsigned long mqLast = 0;
+
+bool settingsDirty = false;
+unsigned long dirtyAt = 0;
+unsigned long lastActivity = 0;
+bool displayIsOff = false;
+int curContrast = -1;
+bool curInv = false;
+unsigned long alertUntil = 0;
+
+// Every numeric setting lives in this table: name, where it is stored, allowed range.
+// Add a row here and it is automatically saved, exported/imported and sent to the dashboard.
+struct IntKey { const char* key; int* ptr; int lo; int hi; };
+const IntKey INT_KEYS[] = {
+  {"lastMode", &cfg.lastMode, 0, 6},
+  {"rememberMode", &cfg.rememberMode, 0, 1},
+  {"face", &cfg.face, 0, NUM_FACES - 1},
+  {"faceRotateSec", &cfg.faceRotateSec, 0, 3600},
+  {"brightness", &cfg.brightness, 0, 255},
+  {"flip", &cfg.flip, 0, 1},
+  {"invert", &cfg.invert, 0, 1},
+  {"tzMin", &cfg.tzMin, -720, 840},
+  {"dst", &cfg.dst, 0, 1},
+  {"use24h", &cfg.use24h, 0, 1},
+  {"dateFmt", &cfg.dateFmt, 0, 2},
+  {"pomoWork", &cfg.pomoWork, 1, 99},
+  {"pomoShort", &cfg.pomoShort, 1, 60},
+  {"pomoLong", &cfg.pomoLong, 1, 99},
+  {"pomoRounds", &cfg.pomoRounds, 1, 8},
+  {"pomoAuto", &cfg.pomoAuto, 0, 1},
+  {"mqSpeed", &cfg.mqSpeed, 1, 10},
+  {"mqSize", &cfg.mqSize, 1, 3},
+  {"nightSched", &cfg.nightSched, 0, 1},
+  {"nightStart", &cfg.nightStart, 0, 1439},
+  {"nightEnd", &cfg.nightEnd, 0, 1439},
+  {"nightAction", &cfg.nightAction, 0, 1},
+  {"nightBright", &cfg.nightBright, 0, 255},
+  {"idleMin", &cfg.idleMin, 0, 1440}
+};
+const int N_INT_KEYS = sizeof(INT_KEYS) / sizeof(INT_KEYS[0]);
+
+bool applySetting(const String &k, const String &v) {
+  for (int i = 0; i < N_INT_KEYS; i++) {
+    if (k == INT_KEYS[i].key) {
+      *INT_KEYS[i].ptr = clampi((int)v.toInt(), INT_KEYS[i].lo, INT_KEYS[i].hi);
+      return true;
+    }
+  }
+  if (k == "deviceName") {
+    cfg.deviceName = cleanText(v, 24);
+    if (!cfg.deviceName.length()) cfg.deviceName = "ESP8266 IoT Hub";
+    return true;
+  }
+  if (k == "bootText") { cfg.bootText = cleanText(v, 21); return true; }
+  if (k == "anim") {
+    if (v == "Stars" || v == "Moon" || v == "DaySky" || v == "LofiGarden") currentAnimation = v;
+    return true;
+  }
+  return false;
+}
+
+String settingsText() {
+  String s;
+  s += "deviceName=" + cfg.deviceName + "\n";
+  s += "bootText=" + cfg.bootText + "\n";
+  s += "anim=" + currentAnimation + "\n";
+  for (int i = 0; i < N_INT_KEYS; i++) s += String(INT_KEYS[i].key) + "=" + String(*INT_KEYS[i].ptr) + "\n";
+  for (size_t i = 0; i < marqueeMsgs.size(); i++) s += "msg=" + marqueeMsgs[i] + "\n";
+  return s;
+}
+
+void parseSettings(const String &text) {
+  bool gotMsg = false;
+  int pos = 0;
+  while (pos < (int)text.length()) {
+    int nl = text.indexOf('\n', pos);
+    if (nl < 0) nl = text.length();
+    String line = text.substring(pos, nl);
+    pos = nl + 1;
+    line.trim();
+    int eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    String k = line.substring(0, eq), v = line.substring(eq + 1);
+    if (k == "msg") {
+      if (!gotMsg) { marqueeMsgs.clear(); gotMsg = true; }
+      String m = cleanText(v, 100);
+      if (m.length() && marqueeMsgs.size() < MAX_MSGS) marqueeMsgs.push_back(m);
+    } else {
+      applySetting(k, v);
+    }
+  }
+  if (marqueeMsgs.empty()) marqueeMsgs.push_back(DEFAULT_MSG);
+}
+
+void saveSettings() {
+  settingsDirty = false;
+  File f = LittleFS.open("/settings.txt", "w");
+  if (f) { f.print(settingsText()); f.close(); }
+}
+
+void markDirty() { settingsDirty = true; dirtyAt = millis(); }   // saved ~3 s later (saves flash wear)
+
+void loadSettings() {
+  File f = LittleFS.open("/settings.txt", "r");
+  if (f) {
+    String t = f.readString();
+    f.close();
+    parseSettings(t);
+  } else {
+    File g = LittleFS.open("/face.txt", "r");   // migrate the face saved by the previous version
+    if (g) { cfg.face = clampi((int)g.parseInt(), 0, NUM_FACES - 1); g.close(); }
+  }
+  if (marqueeMsgs.empty()) marqueeMsgs.push_back(DEFAULT_MSG);
+}
+
+// ---------------- POMODORO ----------------
+enum { PH_WORK = 0, PH_SHORT = 1, PH_LONG = 2 };
+int pomoPhase = PH_WORK;
+bool pomoActive = false;            // a session has been started (running or paused)
+bool pomoRunning = false;
+unsigned long pomoEndMs = 0, pomoRemainMs = 0;
+int pomoDone = 0;                   // focus sessions completed
+int pomoRound = 0;                  // focus sessions finished in the current cycle
+
+unsigned long pomoPhaseMs(int ph) {
+  int mins = (ph == PH_WORK) ? cfg.pomoWork : (ph == PH_SHORT ? cfg.pomoShort : cfg.pomoLong);
+  return (unsigned long)mins * 60000UL;
+}
+
+unsigned long pomoRemaining() {
+  if (!pomoActive) return pomoPhaseMs(PH_WORK);
+  if (!pomoRunning) return pomoRemainMs;
+  long d = (long)(pomoEndMs - millis());
+  return d > 0 ? (unsigned long)d : 0;
+}
+
+void pomoStart() {   // start, or resume when paused
+  if (!pomoActive) {
+    pomoPhase = PH_WORK;
+    pomoRemainMs = pomoPhaseMs(PH_WORK);
+    pomoActive = true;
+  }
+  if (!pomoRunning) {
+    pomoRunning = true;
+    pomoEndMs = millis() + pomoRemainMs;
+  }
+}
+
+void pomoPause() {
+  if (pomoRunning) { pomoRemainMs = pomoRemaining(); pomoRunning = false; }
+}
+
+void pomoReset() {
+  pomoActive = false; pomoRunning = false;
+  pomoPhase = PH_WORK; pomoRound = 0; pomoDone = 0;
+}
+
+// counted = a finished focus session (not a skip); byTimer = the countdown reached zero
+void pomoAdvance(bool counted, bool byTimer) {
+  if (pomoPhase == PH_WORK) {
+    if (counted) { pomoDone++; pomoRound++; }
+    if (pomoRound >= cfg.pomoRounds) { pomoPhase = PH_LONG; pomoRound = 0; }
+    else pomoPhase = PH_SHORT;
+  } else {
+    pomoPhase = PH_WORK;
+  }
+  pomoRemainMs = pomoPhaseMs(pomoPhase);
+  if (byTimer) alertUntil = millis() + 4000;   // blink the screen
+  if (byTimer && !cfg.pomoAuto) pomoRunning = false;
+  else if (pomoRunning || byTimer) { pomoRunning = true; pomoEndMs = millis() + pomoRemainMs; }
+}
+
+void pomoTick() {
+  if (pomoRunning && (long)(millis() - pomoEndMs) >= 0) pomoAdvance(true, true);
+}
+
+// ---------------- DISPLAY SETTINGS + NIGHT MODE ----------------
+void wake() { lastActivity = millis(); }
+
+void applyDisplaySettings() {
+  display.setRotation(cfg.flip ? 2 : 0);
+  display.invertDisplay(cfg.invert != 0);
+  curInv = (cfg.invert != 0);
+  curContrast = -1;   // forces the brightness to be re-sent
+}
+
+// Local time = UTC + timezone offset (+1 h if DST is ticked)
+time_t localNow() { return time(nullptr) + (long)(cfg.tzMin + (cfg.dst ? 60 : 0)) * 60L; }
+
+bool inNightWindow() {
+  if (!cfg.nightSched) return false;
+  if (time(nullptr) < 100000) return false;   // clock not synced yet
+  time_t ln = localNow();
+  int mins = (int)((ln % 86400) / 60);
+  int s = cfg.nightStart, e = cfg.nightEnd;
+  if (s == e) return false;
+  return (s < e) ? (mins >= s && mins < e) : (mins >= s || mins < e);
+}
+
+void updateNight() {
+  unsigned long idleFor = millis() - lastActivity;
+  bool idle   = cfg.idleMin > 0 && idleFor > (unsigned long)cfg.idleMin * 60000UL;
+  bool sched  = inNightWindow() && idleFor > 60000UL;   // dashboard use wakes the screen for 1 minute
+  bool alert  = millis() < alertUntil;
+  bool night  = (idle || sched) && !alert;
+  bool wantOff = night && cfg.nightAction == 1;
+  int target = night ? cfg.nightBright : cfg.brightness;
+
+  if (wantOff != displayIsOff) {
+    display.ssd1306_command(wantOff ? SSD1306_DISPLAYOFF : SSD1306_DISPLAYON);
+    displayIsOff = wantOff;
+  }
+  if (!wantOff && target != curContrast) {
+    display.ssd1306_command(SSD1306_SETCONTRAST);
+    display.ssd1306_command(target);
+    curContrast = target;
+  }
+}
 
 // ---------------- TO-DO LIST (saved to flash) ----------------
 struct Todo { String text; bool done; };
@@ -82,24 +322,9 @@ void loadTodos() {
 const char* DAY_FULL[] = {"SUNDAY", "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"};
 const char* DAY_ABBR[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
 const char* MON_ABBR[] = {"JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
-#define NUM_FACES 5   // 0 Classic, 1 Big Time, 2 Analog, 3 Binary, 4 Calendar
-int watchFace = 0;
-
-void saveFace() {
-  File f = LittleFS.open("/face.txt", "w");
-  if (f) { f.print(watchFace); f.close(); }
-}
-
-void loadFace() {
-  File f = LittleFS.open("/face.txt", "r");
-  if (!f) return;
-  int v = f.parseInt();
-  if (v >= 0 && v < NUM_FACES) watchFace = v;
-  f.close();
-}
 
 // Centre text inside [areaX, areaX+areaW]. y = top for the default font, baseline for custom fonts.
-void printCentered(const String &s, int y, int areaX = 0, int areaW = 128) {
+void printCenteredIn(const String &s, int y, int areaX, int areaW) {
   int16_t x1, y1;
   uint16_t w, h;
   display.getTextBounds(s, 0, y, &x1, &y1, &w, &h);
@@ -107,25 +332,41 @@ void printCentered(const String &s, int y, int areaX = 0, int areaW = 128) {
   display.print(s);
 }
 
+void printCentered(const String &s, int y) { printCenteredIn(s, y, 0, 128); }
+
+void fmtDate(char *out, const struct tm &t) {
+  if (cfg.dateFmt == 1)      sprintf(out, "%02d/%02d/%04d", t.tm_mon + 1, t.tm_mday, t.tm_year + 1900);
+  else if (cfg.dateFmt == 2) sprintf(out, "%04d-%02d-%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+  else                       sprintf(out, "%02d/%02d/%04d", t.tm_mday, t.tm_mon + 1, t.tm_year + 1900);
+}
+
+int shownFace() {
+  if (cfg.faceRotateSec <= 0) return cfg.face;
+  return (int)((millis() / ((unsigned long)cfg.faceRotateSec * 1000UL)) % NUM_FACES);
+}
+
 void drawWatchFace() {
-  time_t now = time(nullptr);
   display.setFont(NULL);
-  if (now < 100000) {   // NTP not synced yet
+  if (time(nullptr) < 100000) {   // NTP not synced yet
     display.setTextSize(1);
     printCentered("Syncing time...", 28);
     return;
   }
-  struct tm t = *localtime(&now);
+  time_t ln = localNow();
+  struct tm t = *gmtime(&ln);
   int H = t.tm_hour, M = t.tm_min, S = t.tm_sec;
+  int Hd = cfg.use24h ? H : ((H % 12 == 0) ? 12 : H % 12);   // hour as shown
+  const char* ampm = (H >= 12) ? "PM" : "AM";
   char timeStr[9], dateStr[12], buf[8];
-  sprintf(timeStr, "%02d:%02d:%02d", H, M, S);
-  sprintf(dateStr, "%02d/%02d/%04d", t.tm_mday, t.tm_mon + 1, t.tm_year + 1900);
+  sprintf(timeStr, "%02d:%02d:%02d", Hd, M, S);
+  fmtDate(dateStr, t);
 
-  switch (watchFace) {
+  switch (shownFace()) {
     default:
     case 0: {   // Classic: day name, seconds clock, larger date
       display.setTextSize(1);
       printCentered(DAY_FULL[t.tm_wday], 2);
+      if (!cfg.use24h) { display.setCursor(114, 2); display.print(ampm); }
       display.setTextSize(2);
       printCentered(timeStr, 16);
       display.setFont(&FreeSans9pt7b);   // date is a bit bigger than the small font
@@ -135,13 +376,14 @@ void drawWatchFace() {
       break;
     }
     case 1: {   // Big Time: huge HH:MM, blinking colon, seconds bar
-      sprintf(buf, "%02d%c%02d", H, (S % 2 == 0) ? ':' : ' ', M);
+      sprintf(buf, "%02d%c%02d", Hd, (S % 2 == 0) ? ':' : ' ', M);
       display.setTextSize(4);
       printCentered(buf, 4);
       display.drawRect(4, 42, 120, 5, SSD1306_WHITE);
       display.fillRect(4, 42, (S * 120) / 59, 5, SSD1306_WHITE);
       display.setTextSize(1);
       printCentered(String(DAY_ABBR[t.tm_wday]) + "  " + dateStr, 53);
+      if (!cfg.use24h) { display.setCursor(114, 53); display.print(ampm); }
       break;
     }
     case 2: {   // Analog dial with day + date panel
@@ -168,17 +410,17 @@ void drawWatchFace() {
       display.fillCircle(cx, cy, 2, SSD1306_WHITE);
 
       display.setTextSize(2);
-      printCentered(DAY_ABBR[t.tm_wday], 6, 66, 62);
+      printCenteredIn(DAY_ABBR[t.tm_wday], 6, 66, 62);
       sprintf(buf, "%02d", t.tm_mday);
       display.setTextSize(3);
-      printCentered(buf, 26, 66, 62);
+      printCenteredIn(buf, 26, 66, 62);
       sprintf(buf, "%04d", t.tm_year + 1900);
       display.setTextSize(1);
-      printCentered(String(MON_ABBR[t.tm_mon]) + " " + buf, 54, 66, 62);
+      printCenteredIn(String(MON_ABBR[t.tm_mon]) + " " + buf, 54, 66, 62);
       break;
     }
     case 3: {   // Binary (BCD) clock
-      int digits[6] = {H / 10, H % 10, M / 10, M % 10, S / 10, S % 10};
+      int digits[6] = {Hd / 10, Hd % 10, M / 10, M % 10, S / 10, S % 10};
       int maxBits[6] = {2, 4, 3, 4, 3, 4};
       int colX[6] = {10, 26, 52, 68, 94, 110};
       for (int c = 0; c < 6; c++) {
@@ -191,7 +433,9 @@ void drawWatchFace() {
         }
       }
       display.setTextSize(1);
-      printCentered(timeStr, 56);
+      String ts = timeStr;
+      if (!cfg.use24h) { ts += ' '; ts += ampm; }
+      printCentered(ts, 56);
       break;
     }
     case 4: {   // Calendar: giant date number + day / month / time
@@ -207,9 +451,14 @@ void drawWatchFace() {
       display.print(DAY_ABBR[t.tm_wday]);
       display.setCursor(66, 26);
       display.print(MON_ABBR[t.tm_mon]);
-      sprintf(buf, "%02d:%02d", H, M);
+      sprintf(buf, "%02d:%02d", Hd, M);
       display.setCursor(66, 46);
       display.print(buf);
+      if (!cfg.use24h) {
+        display.setTextSize(1);
+        display.setCursor(108, 28);
+        display.print(ampm);
+      }
       break;
     }
   }
@@ -262,8 +511,15 @@ void animStep() {
 void handleRoot();
 void handleStatusJSON();
 void handleSetMode();
-void handlePomodoroConfig();
-void handleSetMarquee();
+void handleSettingsGet();
+void handleSettingsSet();
+void handleExport();
+void handleImport();
+void handleResetSettings();
+void handleMqAdd();
+void handleMqDel();
+void handleMqEdit();
+void handleMqClear();
 void handleAnimUploadData();
 void handleAnimUploadDone();
 void handleFsInfo();
@@ -276,6 +532,16 @@ void handleMoveTodo();
 void handleClearTodo();
 void handleClearDone();
 void handleAnim();
+String jsonEsc(const String &s);
+
+// Normal routes count as dashboard activity (they wake a dimmed screen);
+// "quiet" routes are used for background polling and do not.
+void route(const char* uri, ESP8266WebServer::THandlerFunction fn) {
+  server.on(uri, [fn]() { wake(); fn(); });
+}
+void routeQuiet(const char* uri, ESP8266WebServer::THandlerFunction fn) {
+  server.on(uri, fn);
+}
 
 void setup() {
   Serial.begin(115200);
@@ -283,19 +549,25 @@ void setup() {
   if (!LittleFS.begin()) {
     Serial.println("LittleFS Mount Failed!");
   }
+  loadSettings();
   loadTodos();
-  loadFace();
 
   if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
     Serial.println(F("OLED init failed"));
     for (;;);
   }
   Wire.setClock(800000);   // faster I2C = smoother GIFs (use 400000 if your OLED glitches)
+  applyDisplaySettings();
+  if (cfg.rememberMode) activeMode = cfg.lastMode;
+  wake();
 
   display.clearDisplay();
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
-  display.setCursor(0, 20);
+  display.setCursor(0, 0);
+  display.println(cfg.deviceName);
+  display.println(cfg.bootText);
+  display.println();
   display.println("Connecting WiFi...");
   display.display();
 
@@ -311,58 +583,84 @@ void setup() {
   if (WiFi.status() == WL_CONNECTED) {
     Serial.print("\nConnected! IP Address: ");
     Serial.println(WiFi.localIP());
+    display.clearDisplay();
+    display.setCursor(0, 0);
+    display.println("Connected!");
+    display.println();
+    display.println("Open in browser:");
+    display.println(WiFi.localIP().toString());
+    display.display();
+    delay(2500);
   }
 
-  configTime(gmtOffset_sec, daylightOffset_sec, "pool.ntp.org", "time.nist.gov");
+  configTime(0, 0, "pool.ntp.org", "time.nist.gov");   // UTC; the timezone is applied in code (see localNow)
 
   // Web Server Routes
-  server.on("/", handleRoot);
-  server.on("/status", handleStatusJSON);
-  server.on("/set_mode", handleSetMode);
+  route("/", handleRoot);
+  routeQuiet("/status", handleStatusJSON);
+  route("/set_mode", handleSetMode);
 
-  server.on("/sw_start", []() { swRunning = true; swStartMillis = millis() - (swElapsedSeconds * 1000); server.send(204); });
-  server.on("/sw_stop", []() { swRunning = false; server.send(204); });
-  server.on("/sw_reset", []() { swRunning = false; swElapsedSeconds = 0; server.send(204); });
+  route("/sw_start", []() { swRunning = true; swStartMillis = millis() - (swElapsedSeconds * 1000); server.send(204); });
+  route("/sw_stop", []() { swRunning = false; server.send(204); });
+  route("/sw_reset", []() { swRunning = false; swElapsedSeconds = 0; server.send(204); });
 
-  server.on("/pomo_config", handlePomodoroConfig);
-  server.on("/pomo_start", []() {
-    pomoRunning = true;
-    isWorkPhase = true;
-    pomoEndMillis = millis() + (pomoTotalSecs * 1000);
+  route("/pomo_start", []() { pomoStart(); server.send(204); });
+  route("/pomo_pause", []() { pomoPause(); server.send(204); });
+  route("/pomo_reset", []() { pomoReset(); server.send(204); });
+  route("/pomo_skip",  []() { if (pomoActive) pomoAdvance(false, false); server.send(204); });
+
+  route("/set_face", []() {
+    if (server.hasArg("f")) cfg.face = clampi((int)server.arg("f").toInt(), 0, NUM_FACES - 1);
+    cfg.faceRotateSec = 0;   // picking a face manually turns auto-rotate off
+    activeMode = 0;
+    cfg.lastMode = 0;
+    saveSettings();
     server.send(204);
   });
-  server.on("/pomo_stop", []() { pomoRunning = false; server.send(204); });
 
-  server.on("/set_marquee", handleSetMarquee);
+  // Settings: read, change, backup / share
+  routeQuiet("/settings", handleSettingsGet);
+  route("/set", handleSettingsSet);
+  routeQuiet("/export", handleExport);
+  route("/import", handleImport);
+  route("/reset_settings", handleResetSettings);
+
+  // Marquee messages
+  route("/mq_add", handleMqAdd);
+  route("/mq_del", handleMqDel);
+  route("/mq_edit", handleMqEdit);
+  route("/mq_clear", handleMqClear);
 
   // Image + GIF: streaming binary upload straight to flash
   server.on("/upload_anim", HTTP_POST, handleAnimUploadDone, handleAnimUploadData);
-  server.on("/fs_info", handleFsInfo);
-  server.on("/del_anim", []() { animClose(); LittleFS.remove("/logo.anim"); server.send(204); });
+  routeQuiet("/fs_info", handleFsInfo);
+  route("/del_anim", []() { animClose(); LittleFS.remove("/logo.anim"); server.send(204); });
 
-  server.on("/todos", handleTodosJSON);
-  server.on("/add_todo", handleAddTodo);
-  server.on("/del_todo", handleDeleteTodo);
-  server.on("/toggle_todo", handleToggleTodo);
-  server.on("/edit_todo", handleEditTodo);
-  server.on("/move_todo", handleMoveTodo);
-  server.on("/clear_todo", handleClearTodo);
-  server.on("/clear_done", handleClearDone);
-  server.on("/set_face", []() {
-    if (server.hasArg("f")) {
-      int f = server.arg("f").toInt();
-      if (f >= 0 && f < NUM_FACES) { watchFace = f; saveFace(); }
-    }
-    activeMode = 0;
-    server.send(204);
-  });
-  server.on("/anim", handleAnim);
+  routeQuiet("/todos", handleTodosJSON);
+  route("/add_todo", handleAddTodo);
+  route("/del_todo", handleDeleteTodo);
+  route("/toggle_todo", handleToggleTodo);
+  route("/edit_todo", handleEditTodo);
+  route("/move_todo", handleMoveTodo);
+  route("/clear_todo", handleClearTodo);
+  route("/clear_done", handleClearDone);
+  route("/anim", handleAnim);
 
   server.begin();
 }
 
 void loop() {
   server.handleClient();
+  pomoTick();
+  updateNight();
+  if (settingsDirty && millis() - dirtyAt > 3000) saveSettings();
+
+  // Pomodoro alert: blink the screen for a few seconds when a phase ends
+  bool blinkNow = (millis() < alertUntil) && ((millis() / 300) % 2 == 0);
+  bool wantInv = (cfg.invert != 0) != blinkNow;
+  if (wantInv != curInv) { display.invertDisplay(wantInv); curInv = wantInv; }
+
+  if (displayIsOff) { delay(100); return; }   // night mode: screen off
 
   display.clearDisplay();
 
@@ -387,39 +685,62 @@ void loop() {
     display.print(swStr);
 
   } else if (activeMode == 2) {
-    unsigned long remainingSecs = 0;
-    if (pomoRunning && millis() < pomoEndMillis) {
-      remainingSecs = (pomoEndMillis - millis()) / 1000;
-    } else if (pomoRunning && millis() >= pomoEndMillis) {
-      isWorkPhase = !isWorkPhase;
-      unsigned long nextDuration = isWorkPhase ? pomoTotalSecs : pomoBreakSecs;
-      pomoEndMillis = millis() + (nextDuration * 1000);
+    // Mode 2: Pomodoro (phase, countdown, progress bar, session counter, round dots)
+    unsigned long rem = pomoRemaining();
+    unsigned long total = pomoPhaseMs(pomoActive ? pomoPhase : (int)PH_WORK);
+    String title = !pomoActive ? "READY" : (pomoPhase == PH_WORK ? "FOCUS" : (pomoPhase == PH_SHORT ? "SHORT BREAK" : "LONG BREAK"));
+    if (pomoActive && !pomoRunning) title += " (paused)";
+    display.setTextSize(1);
+    printCentered(title, 2);
+
+    int secsLeft = (int)((rem + 999) / 1000);
+    char pb[8];
+    sprintf(pb, "%02d:%02d", secsLeft / 60, secsLeft % 60);
+    display.setTextSize(3);
+    printCentered(pb, 14);
+
+    display.drawRect(4, 42, 120, 6, SSD1306_WHITE);
+    if (pomoActive && total > 0) {
+      unsigned long el = total > rem ? total - rem : 0;
+      display.fillRect(4, 42, (int)(120.0f * el / total), 6, SSD1306_WHITE);
     }
 
     display.setTextSize(1);
-    display.setCursor(16, 6);
-    display.print(isWorkPhase ? "- POMODORO WORK -" : "- BREAK TIME! -");
-
-    int pMins = remainingSecs / 60;
-    int pSecs = remainingSecs % 60;
-    char pomoStr[6];
-    sprintf(pomoStr, "%02d:%02d", pMins, pSecs);
-
-    display.setTextSize(3);
-    display.setCursor(24, 26);
-    display.print(pomoStr);
+    display.setCursor(2, 54);
+    display.print("Done ");
+    display.print(pomoDone);
+    int rounds = clampi(cfg.pomoRounds, 1, 8);
+    int filled = (pomoActive && pomoPhase == PH_LONG) ? rounds : pomoRound;
+    int x0 = 126 - rounds * 8;
+    for (int i = 0; i < rounds; i++) {
+      if (i < filled) display.fillRect(x0 + i * 8, 55, 6, 6, SSD1306_WHITE);
+      else display.drawRect(x0 + i * 8, 55, 6, 6, SSD1306_WHITE);
+    }
 
   } else if (activeMode == 3) {
-    // Mode 3: Single-Line Scrolling Marquee Ticker
-    display.setTextSize(1);
-    display.setCursor(marqueeX, 28);
-    display.print(marqueeText);
+    // Mode 3: Scrolling marquee (several messages, adjustable speed and text size)
+    if (marqueeMsgs.empty()) marqueeMsgs.push_back(DEFAULT_MSG);
+    if (mqIdx >= (int)marqueeMsgs.size()) mqIdx = 0;
+    String m = marqueeMsgs[mqIdx];
+    for (size_t k = 0; k < m.length(); k++) if ((uint8_t)m[k] > 126) m.setCharAt(k, '?');
+    int sz = cfg.mqSize;
+    int w = m.length() * 6 * sz;
 
-    marqueeX -= 2;
-    if (marqueeX < -(int)(marqueeText.length() * 6)) {
-      marqueeX = 128;
+    unsigned long nowMs = millis();
+    float dt = (nowMs - mqLast) / 1000.0f;
+    if (dt > 0.2f || dt < 0) dt = 0.04f;
+    mqLast = nowMs;
+    mqX -= cfg.mqSpeed * 20.0f * dt;   // pixels per second, independent of frame rate
+    if (mqX < -w) {
+      mqX = 128;
+      mqIdx = (mqIdx + 1) % marqueeMsgs.size();
     }
-    delay(35);
+
+    display.setTextWrap(false);
+    display.setTextSize(sz);
+    display.setCursor((int)mqX, (64 - 8 * sz) / 2);
+    display.print(m);
+    display.setTextWrap(true);
 
   } else if (activeMode == 4) {
     // Mode 4: Image / GIF (frame read from flash only when it is time to change)
@@ -548,18 +869,33 @@ void loop() {
   }
 
   display.display();
-  delay(activeMode == 4 ? 2 : 40);
+  delay(activeMode == 4 ? 2 : (activeMode == 3 ? 10 : 40));
+}
+
+String localStamp() {
+  if (time(nullptr) < 100000) return "";
+  time_t ln = localNow();
+  struct tm t = *gmtime(&ln);
+  char b[24];
+  sprintf(b, "%04d-%02d-%02d %02d:%02d:%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
+  return String(b);
 }
 
 void handleStatusJSON() {
-  String json = "{";
-  json += "\"mode\":" + String(activeMode) + ",";
-  json += "\"sw_sec\":" + String(swElapsedSeconds) + ",";
-  json += "\"sw_run\":" + String(swRunning ? 1 : 0) + ",";
-  json += "\"pomo_run\":" + String(pomoRunning ? 1 : 0) + ",";
-  json += "\"face\":" + String(watchFace);
-  json += "}";
-  server.send(200, "application/json", json);
+  String j = "{";
+  j += "\"mode\":" + String(activeMode) + ",";
+  j += "\"sw_sec\":" + String(swElapsedSeconds) + ",";
+  j += "\"sw_run\":" + String(swRunning ? 1 : 0) + ",";
+  j += "\"face\":" + String(cfg.face) + ",";
+  j += "\"local\":\"" + localStamp() + "\",";
+  j += "\"pomo\":{\"active\":" + String(pomoActive ? 1 : 0);
+  j += ",\"run\":" + String(pomoRunning ? 1 : 0);
+  j += ",\"phase\":" + String(pomoPhase);
+  j += ",\"rem\":" + String(pomoRemaining() / 1000);
+  j += ",\"done\":" + String(pomoDone);
+  j += ",\"round\":" + String(pomoRound) + "}";
+  j += "}";
+  server.send(200, "application/json", j);
 }
 
 
@@ -594,14 +930,16 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
   #upProg { display: none; margin-top: 8px; }
   #upBar { width: 100%; height: 14px; }
   #gifControls { display: none; margin: 6px 0; }
-  #todoIn { width: 100%; box-sizing: border-box; padding: 6px; border: 1px solid #ccc; border-radius: 4px; background: var(--card-bg); color: var(--text); font-family: inherit; resize: vertical; }
+  #todoIn, #msgIn { width: 100%; box-sizing: border-box; padding: 6px; border: 1px solid #ccc; border-radius: 4px; background: var(--card-bg); color: var(--text); font-family: inherit; resize: vertical; }
   .mini { padding: 2px 7px !important; margin: 1px !important; font-size: 13px; }
+  .f { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 6px 0; font-size: 13px; text-align: left; }
+  .f input[type=text], .f input[type=number], .f input[type=time], .f select { width: 150px; box-sizing: border-box; padding: 5px; border: 1px solid #ccc; border-radius: 4px; background: var(--card-bg); color: var(--text); }
 </style>
 </head>
 <body>
 
 <div class="theme-toggle" onclick="toggleTheme()">🌓 Theme</div>
-<h2>ESP8266 IoT Hub</h2>
+<h2 id='devTitle'>ESP8266 IoT Hub</h2>
 
 <div class='card'><h3>Select Screen Mode</h3>
   <button onclick="setMode(0)">Clock</button>
@@ -626,20 +964,31 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 </div>
 
 <div class='card'><h3>Pomodoro Timer</h3>
-  <form action='/pomo_config' method='GET'>
-    Work Mins: <input type='number' name='work' value='25' min='1' max='99'><br><br>
-    Break Mins: <input type='number' name='break' value='5' min='1' max='99'><br>
-    <input type='submit' value='Configure'>
-  </form>
-  <button onclick="fetch('/pomo_start')" style='background:green;'>Start</button>
-  <button onclick="fetch('/pomo_stop')" style='background:orange;'>Stop</button>
+  <div id='pomo-display' style='font-size:20px; font-weight:bold; margin-bottom:8px;'>Ready</div>
+  <button onclick="fetch('/pomo_start')" style='background:green;'>Start / Resume</button>
+  <button onclick="fetch('/pomo_pause')" style='background:orange;'>Pause</button>
+  <button onclick="fetch('/pomo_skip')">Skip</button>
+  <button onclick="fetch('/pomo_reset')" style='background:red;'>Reset</button>
+  <div class='f'>Focus (minutes) <input type='number' data-k='pomoWork' min='1' max='99'></div>
+  <div class='f'>Short break (minutes) <input type='number' data-k='pomoShort' min='1' max='60'></div>
+  <div class='f'>Long break (minutes) <input type='number' data-k='pomoLong' min='1' max='99'></div>
+  <div class='f'>Long break after (sessions) <input type='number' data-k='pomoRounds' min='1' max='8'></div>
+  <div class='f'>Auto-start next phase <input type='checkbox' data-k='pomoAuto'></div>
+  <button onclick='saveCard(this)'>Save</button>
+  <div class='hint'>The screen blinks when a phase ends. New durations apply from the next phase.</div>
 </div>
 
-<div class='card'><h3>Scrolling Marquee Text</h3>
-  <form action='/set_marquee' method='GET'>
-    <input type='text' name='text' placeholder='Marquee text...'>
-    <input type='submit' value='Update'>
-  </form>
+<div class='card'><h3>Scrolling Marquee</h3>
+  <div id='msgList' style='text-align:left'></div>
+  <textarea id='msgIn' rows='2' maxlength='400' placeholder='New message(s)... one per line (max 10)'></textarea>
+  <button onclick='addMsgs()'>Add</button>
+  <button onclick='setMode(3)'>Show on OLED</button>
+  <button class='del-btn' onclick='mqCall("/mq_clear")'>Clear all</button>
+  <div class='f'>Speed (1 slow - 10 fast) <input type='number' data-k='mqSpeed' min='1' max='10'></div>
+  <div class='f'>Text size
+    <select data-k='mqSize'><option value='1'>Small</option><option value='2'>Medium</option><option value='3'>Large</option></select>
+  </div>
+  <button onclick='saveCard(this)'>Save</button>
 </div>
 
 <div class='card'><h3>OLED Image / GIF Uploader</h3>
@@ -716,6 +1065,52 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
   <button onclick="fetch('/anim?style=LofiGarden')">Lofi Garden</button>
 </div>
 
+<div class='card'><h3>Display &amp; Device</h3>
+  <div class='f'>Device name <input type='text' data-k='deviceName' maxlength='24'></div>
+  <div class='f'>Boot message <input type='text' data-k='bootText' maxlength='21'></div>
+  <div class='f'>Brightness (0-255) <input type='number' data-k='brightness' min='0' max='255'></div>
+  <div class='f'>Flip screen 180&deg; <input type='checkbox' data-k='flip'></div>
+  <div class='f'>Invert colours <input type='checkbox' data-k='invert'></div>
+  <div class='f'>Start in last used mode <input type='checkbox' data-k='rememberMode'></div>
+  <div class='f'>Auto-rotate watch faces (sec, 0 = off) <input type='number' data-k='faceRotateSec' min='0' max='3600'></div>
+  <div class='f'>Dashboard accent colour <input type='color' id='accent' onchange='setAccent(this.value)'></div>
+  <button onclick='saveCard(this)'>Save</button>
+  <div class='hint'>The accent colour is remembered by this browser only.</div>
+</div>
+
+<div class='card'><h3>Time &amp; Date</h3>
+  <div class='f'>Timezone <select id='tzSel' data-k='tzMin'></select></div>
+  <button onclick='detectTz()'>Use this device's timezone</button>
+  <div class='f'>Daylight saving (+1 h) <input type='checkbox' data-k='dst'></div>
+  <div class='f'>24-hour clock <input type='checkbox' data-k='use24h'></div>
+  <div class='f'>Date format
+    <select data-k='dateFmt'><option value='0'>DD/MM/YYYY</option><option value='1'>MM/DD/YYYY</option><option value='2'>YYYY-MM-DD</option></select>
+  </div>
+  <button onclick='saveCard(this)'>Save</button>
+  <div class='hint' id='devTime'>Device time: ...</div>
+</div>
+
+<div class='card'><h3>Night Mode</h3>
+  <div class='f'>Use a schedule <input type='checkbox' data-k='nightSched'></div>
+  <div class='f'>From <input type='time' data-k='nightStart' data-t='time'></div>
+  <div class='f'>Until <input type='time' data-k='nightEnd' data-t='time'></div>
+  <div class='f'>Idle timeout (minutes, 0 = off) <input type='number' data-k='idleMin' min='0' max='1440'></div>
+  <div class='f'>When it is night
+    <select data-k='nightAction'><option value='0'>Dim the screen</option><option value='1'>Turn the screen off</option></select>
+  </div>
+  <div class='f'>Dim brightness (0-255) <input type='number' data-k='nightBright' min='0' max='255'></div>
+  <button onclick='saveCard(this)'>Save</button>
+  <div class='hint'>Idle = no use of this dashboard for that long. Opening or using the dashboard wakes the screen for a minute, and a Pomodoro alert always wakes it.</div>
+</div>
+
+<div class='card'><h3>Backup &amp; Share</h3>
+  <button onclick="location.href='/export'">Export settings</button>
+  <label class='opt'>Import <input type='file' accept='.txt' onchange='importSettings(event)'></label>
+  <button class='del-btn' onclick='resetSettings()'>Reset to defaults</button>
+  <div class='hint'>Export saves your settings and marquee messages to a text file you can share or restore later.</div>
+</div>
+
+
 <script>
 function toggleTheme() {
   document.body.classList.toggle('dark');
@@ -744,7 +1139,7 @@ function highlightFace(i) {
     if (b) b.style.outline = (k === i) ? '3px solid #28a745' : 'none';
   });
 }
-function setFace(i) { fetch('/set_face?f=' + i).then(function() { highlightFace(i); }); }
+function setFace(i) { fetch('/set_face?f=' + i).then(function() { highlightFace(i); loadSettings(); }); }
 
 // ---------------- TO-DO MANAGER ----------------
 function todoCall(url) { return fetch(url).then(loadTodos); }
@@ -797,6 +1192,15 @@ setInterval(() => {
     let secs = (data.sw_sec % 60).toString().padStart(2, '0');
     document.getElementById('sw-display').innerText = mins + ":" + secs;
     if (data.face !== undefined) highlightFace(data.face);
+    var p = data.pomo;
+    if (p) {
+      var txt = 'Ready';
+      if (p.active) {
+        txt = ['FOCUS', 'SHORT BREAK', 'LONG BREAK'][p.phase] + ' ' + pad2(Math.floor(p.rem / 60)) + ':' + pad2(p.rem % 60) + (p.run ? '' : ' (paused)');
+      }
+      $('pomo-display').textContent = txt + '  \u2022  Done ' + p.done;
+    }
+    if (data.local !== undefined) $('devTime').textContent = 'Device time: ' + (data.local || 'not synced yet');
   }).catch(err => {});
 }, 1000);
 
@@ -821,6 +1225,125 @@ function bindPairs() {
     n.oninput = function() { rowInput(n); };
     r.after(n);
   });
+}
+
+// ---------------- SETTINGS (generic: any input with data-k is loaded and saved automatically) ----------------
+var TZ = [[-720,'UTC-12:00 Baker Island'],[-660,'UTC-11:00 Pago Pago'],[-600,'UTC-10:00 Hawaii'],[-540,'UTC-09:00 Alaska'],
+  [-480,'UTC-08:00 Los Angeles'],[-420,'UTC-07:00 Denver'],[-360,'UTC-06:00 Chicago / Mexico City'],[-300,'UTC-05:00 New York / Bogota'],
+  [-240,'UTC-04:00 Halifax / Caracas'],[-210,'UTC-03:30 Newfoundland'],[-180,'UTC-03:00 Sao Paulo / Buenos Aires'],[-120,'UTC-02:00 Mid-Atlantic'],
+  [-60,'UTC-01:00 Azores'],[0,'UTC+00:00 London / Lisbon'],[60,'UTC+01:00 Paris / Berlin / Lagos'],[120,'UTC+02:00 Cairo / Athens / Johannesburg'],
+  [180,'UTC+03:00 Moscow / Riyadh / Nairobi'],[210,'UTC+03:30 Tehran'],[240,'UTC+04:00 Dubai / Baku'],[270,'UTC+04:30 Kabul'],
+  [300,'UTC+05:00 Karachi / Tashkent'],[330,'UTC+05:30 India (IST) / Sri Lanka'],[345,'UTC+05:45 Kathmandu'],[360,'UTC+06:00 Dhaka / Almaty'],
+  [390,'UTC+06:30 Yangon'],[420,'UTC+07:00 Bangkok / Jakarta'],[480,'UTC+08:00 Singapore / Beijing / Perth'],[525,'UTC+08:45 Eucla'],
+  [540,'UTC+09:00 Tokyo / Seoul'],[570,'UTC+09:30 Adelaide / Darwin'],[600,'UTC+10:00 Sydney / Brisbane'],[660,'UTC+11:00 Solomon Islands'],
+  [720,'UTC+12:00 Auckland / Fiji'],[765,'UTC+12:45 Chatham Islands'],[780,'UTC+13:00 Tonga'],[840,'UTC+14:00 Kiritimati']];
+
+function buildTz() {
+  var sel = $('tzSel');
+  TZ.forEach(function(z) {
+    var o = document.createElement('option');
+    o.value = z[0]; o.textContent = z[1];
+    sel.appendChild(o);
+  });
+}
+
+function detectTz() {
+  var off = -new Date().getTimezoneOffset(), best = TZ[0][0];
+  TZ.forEach(function(z) { if (Math.abs(z[0] - off) < Math.abs(best - off)) best = z[0]; });
+  $('tzSel').value = best;
+  alert('Timezone set to ' + $('tzSel').selectedOptions[0].textContent + '. Tick DST if daylight saving is active, then press Save.');
+}
+
+function pad2(n) { return String(n).padStart(2, '0'); }
+
+function loadSettings() {
+  return fetch('/settings').then(function(r) { return r.json(); }).then(function(c) {
+    document.querySelectorAll('[data-k]').forEach(function(el) {
+      var v = c[el.dataset.k];
+      if (v === undefined) return;
+      if (el.type === 'checkbox') el.checked = !!v;
+      else if (el.dataset.t === 'time') el.value = pad2(Math.floor(v / 60)) + ':' + pad2(v % 60);
+      else el.value = v;
+    });
+    renderMsgs(c.msgs || []);
+    $('devTitle').textContent = c.deviceName;
+    document.title = c.deviceName;
+  }).catch(function() {});
+}
+
+function saveCard(btn) {
+  var q = [];
+  btn.closest('.card').querySelectorAll('[data-k]').forEach(function(el) {
+    var v;
+    if (el.type === 'checkbox') v = el.checked ? 1 : 0;
+    else if (el.dataset.t === 'time') { var p = (el.value || '00:00').split(':'); v = (+p[0]) * 60 + (+p[1]); }
+    else v = el.value;
+    q.push(encodeURIComponent(el.dataset.k) + '=' + encodeURIComponent(v));
+  });
+  fetch('/set?' + q.join('&')).then(function() {
+    var old = btn.textContent;
+    btn.textContent = 'Saved \u2713';
+    setTimeout(function() { btn.textContent = old; }, 1500);
+    loadSettings();
+  });
+}
+
+function setAccent(c) {
+  document.body.style.setProperty('--btn-bg', c);
+  localStorage.setItem('accent', c);
+}
+function applyAccent() {
+  var c = localStorage.getItem('accent');
+  if (c) { document.body.style.setProperty('--btn-bg', c); $('accent').value = c; }
+}
+
+function importSettings(ev) {
+  var f = ev.target.files[0];
+  if (!f) return;
+  var r = new FileReader();
+  r.onload = function() {
+    fetch('/import', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: r.result })
+      .then(function(res) { alert(res.ok ? 'Settings imported!' : 'Import failed'); loadSettings(); loadTodos(); });
+  };
+  r.readAsText(f);
+  ev.target.value = '';
+}
+function resetSettings() {
+  if (confirm('Reset ALL settings (not the to-do list) to defaults?')) fetch('/reset_settings').then(function() { loadSettings(); });
+}
+
+// ---------------- MARQUEE MESSAGES ----------------
+function mqCall(url) { return fetch(url).then(loadSettings); }
+function renderMsgs(list) {
+  var box = $('msgList');
+  box.innerHTML = '';
+  if (!list.length) box.innerHTML = '<div class="hint">No messages.</div>';
+  list.forEach(function(m, i) {
+    var row = document.createElement('div');
+    row.className = 'todo-row';
+    var sp = document.createElement('span');
+    sp.textContent = (i + 1) + '. ' + m;
+    sp.style.cssText = 'flex:1;margin-right:6px;word-break:break-word;';
+    row.appendChild(sp);
+    function mk(label, fn, extra) {
+      var b = document.createElement('button');
+      b.textContent = label; b.className = 'mini' + (extra ? ' ' + extra : '');
+      b.onclick = fn; row.appendChild(b);
+    }
+    mk('\u270E', function() {
+      var n = prompt('Edit message:', m);
+      if (n !== null && n.trim()) mqCall('/mq_edit?id=' + i + '&text=' + encodeURIComponent(n.trim()));
+    });
+    mk('\u2715', function() { mqCall('/mq_del?id=' + i); }, 'del-btn');
+    box.appendChild(row);
+  });
+}
+async function addMsgs() {
+  var lines = $('msgIn').value.split('\n').map(function(s) { return s.trim(); }).filter(Boolean);
+  if (!lines.length) return;
+  for (var k = 0; k < lines.length; k++) await fetch('/mq_add?text=' + encodeURIComponent(lines[k]));
+  $('msgIn').value = '';
+  loadSettings();
 }
 
 // ---------------- CROP + IMAGE UPLOAD ----------------
@@ -1625,6 +2148,9 @@ async function uploadGif() {
 
 bindPairs();
 buildFaces();
+buildTz();
+applyAccent();
+loadSettings();
 loadTodos();
 </script>
 </body>
@@ -1634,24 +2160,113 @@ loadTodos();
 void handleRoot() {
   server.send_P(200, "text/html", INDEX_HTML);
 }
+
 void handleSetMode() {
-  if (server.hasArg("m")) activeMode = server.arg("m").toInt();
+  if (server.hasArg("m")) {
+    int m = server.arg("m").toInt();
+    if (m >= 0 && m <= 6) {
+      activeMode = m;
+      if (m == 3) { mqX = 128; mqLast = millis(); }
+      cfg.lastMode = m;
+      markDirty();
+    }
+  }
   server.send(204);
 }
 
-void handlePomodoroConfig() {
-  if (server.hasArg("work")) pomoTotalSecs = server.arg("work").toInt() * 60;
-  if (server.hasArg("break")) pomoBreakSecs = server.arg("break").toInt() * 60;
-  server.sendHeader("Location", "/"); server.send(303);
+// ---------------- SETTINGS HANDLERS ----------------
+void handleSettingsGet() {
+  String j = "{\"deviceName\":\"" + jsonEsc(cfg.deviceName) + "\",\"bootText\":\"" + jsonEsc(cfg.bootText) + "\",";
+  for (int i = 0; i < N_INT_KEYS; i++) {
+    j += "\"" + String(INT_KEYS[i].key) + "\":" + String(*INT_KEYS[i].ptr) + ",";
+  }
+  j += "\"msgs\":[";
+  for (size_t i = 0; i < marqueeMsgs.size(); i++) {
+    if (i) j += ",";
+    j += "\"" + jsonEsc(marqueeMsgs[i]) + "\"";
+  }
+  j += "]}";
+  server.send(200, "application/json", j);
 }
 
-void handleSetMarquee() {
-  if (server.hasArg("text")) {
-    marqueeText = server.arg("text") + " --- ";
-    marqueeX = 128;
+// /set?key=value&key2=value2 ... (any key from INT_KEYS, deviceName, bootText, anim)
+void handleSettingsSet() {
+  for (int i = 0; i < server.args(); i++) applySetting(server.argName(i), server.arg(i));
+  applyDisplaySettings();
+  saveSettings();
+  server.send(204);
+}
+
+void handleExport() {
+  server.sendHeader("Content-Disposition", "attachment; filename=iot-hub-settings.txt");
+  server.send(200, "text/plain", settingsText());
+}
+
+void handleImport() {
+  String body = server.arg("plain");
+  if (body.length() < 3 || body.length() > 4096) {
+    server.send(400, "text/plain", "Bad settings file");
+    return;
   }
-  activeMode = 3;
-  server.sendHeader("Location", "/"); server.send(303);
+  parseSettings(body);
+  mqIdx = 0;
+  applyDisplaySettings();
+  saveSettings();
+  server.send(200, "text/plain", "OK");
+}
+
+void handleResetSettings() {
+  cfg = Settings();
+  currentAnimation = "Stars";
+  marqueeMsgs.clear();
+  marqueeMsgs.push_back(DEFAULT_MSG);
+  mqIdx = 0;
+  applyDisplaySettings();
+  saveSettings();
+  server.send(204);
+}
+
+// ---------------- MARQUEE MESSAGE HANDLERS ----------------
+void handleMqAdd() {
+  String m = cleanText(server.arg("text"), 100);
+  if (m.length() && marqueeMsgs.size() < MAX_MSGS) {
+    marqueeMsgs.push_back(m);
+    saveSettings();
+  }
+  server.send(204);
+}
+
+void handleMqDel() {
+  if (server.hasArg("id")) {
+    int id = server.arg("id").toInt();
+    if (id >= 0 && id < (int)marqueeMsgs.size()) {
+      marqueeMsgs.erase(marqueeMsgs.begin() + id);
+      if (marqueeMsgs.empty()) marqueeMsgs.push_back(DEFAULT_MSG);
+      mqIdx = 0;
+      saveSettings();
+    }
+  }
+  server.send(204);
+}
+
+void handleMqEdit() {
+  if (server.hasArg("id")) {
+    int id = server.arg("id").toInt();
+    String m = cleanText(server.arg("text"), 100);
+    if (id >= 0 && id < (int)marqueeMsgs.size() && m.length()) {
+      marqueeMsgs[id] = m;
+      saveSettings();
+    }
+  }
+  server.send(204);
+}
+
+void handleMqClear() {
+  marqueeMsgs.clear();
+  marqueeMsgs.push_back(DEFAULT_MSG);
+  mqIdx = 0;
+  saveSettings();
+  server.send(204);
 }
 
 // ---------------- STREAMING IMAGE / GIF UPLOAD ----------------
@@ -1675,6 +2290,7 @@ void handleAnimUploadData() {
 }
 
 void handleAnimUploadDone() {
+  wake();
   File f = LittleFS.open("/up.tmp", "r");
   bool ok = false;
   if (f && f.size() >= 4) {
@@ -1811,8 +2427,12 @@ void handleClearTodo() {
 }
 
 void handleAnim() {
-  if (server.hasArg("style")) currentAnimation = server.arg("style");
+  if (server.hasArg("style")) {
+    String st = server.arg("style");
+    if (st == "Stars" || st == "Moon" || st == "DaySky" || st == "LofiGarden") currentAnimation = st;
+  }
   activeMode = 6;
-  server.sendHeader("Location", "/"); server.send(303);
-
+  cfg.lastMode = 6;
+  markDirty();
+  server.send(204);
 }
